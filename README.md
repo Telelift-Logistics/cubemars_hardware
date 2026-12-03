@@ -58,6 +58,8 @@ An example `ros2_control` URDF config with this hardware interface can be found 
 - `vel_limit`: OPTIONAL. Velocity limit in $\text{rad}/\text{s}$. (see explanation below)
 - `acc_limit`: OPTIONAL. Acceleration limit in $\text{rad}/\text{s}^2$. (see explanation below)
 - `read_only`: OPTIONAL. If set to 1, the current position is logged and no commands are sent to the motors.
+- `max_range`: OPTIONAL. Lift stroke in $\text{m}$ (or $\text{rad}$). Enables calibration and sets its search range. Default 0 (no calibration).
+- `max_position`: OPTIONAL. Highest position (same unit as `max_range`) the joint may be commanded to once calibrated. Default 0, meaning `max_range`. (see explanation below)
 
 ### Encoder Offset
 For single-encoder motors there might be an offset between your desired origin and the zero position of the motor on startup. You can compensate for this offset by using `enc_off`. Note that for this to work properly, the motor has to be close to the origin on startup, otherwise the encoder value will wrap around.
@@ -71,3 +73,8 @@ cansend can0 000005XX#01
 The `position` command interface will by default use the Position Mode (servo mode 4) where the motor runs to the specified position at maximum speed and acceleration. If you want to use the Position-Speed Loop Mode (servo mode 6) you have to specify BOTH `vel_limit` and `acc_limit`. This will limit the maximum acceleration and velocity of the motor (trajectory planning). This does not work well together with a `joint_trajectory_controller`.
 
 Note that these limits have no effect if only one is set or if you don't use the `position` command interface.
+
+### Top Limit and Stored Lift Position
+Once calibrated, position commands are capped at the top limit: the smaller of `max_range` and `max_position` (`max_range` when `max_position` is not positive). Calibration itself (finding the bottom and the midpoint) still uses the full `max_range`.
+
+The lift position is saved in the DB (`db_get_lift_state_service` / `db_set_lift_state_service`) whenever the calibrated lift moves. A midpoint calibration finishes at the saved position if it lies within [0, top limit], otherwise at the bottom. The saved position is loaded at start and reloaded each time a calibration starts, so a value changed in the DB (for example to 0 to recover a lift that faulted at the top) is used by the next calibration without a restart. Nothing is saved while calibrating; the first move after calibration replaces the saved value.

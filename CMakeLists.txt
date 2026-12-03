@@ -69,6 +69,10 @@ if(BUILD_TESTING)
   target_include_directories(test_calibration_target PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
   target_compile_features(test_calibration_target PUBLIC cxx_std_17)
+  ament_add_gtest(test_top_limit test/test_top_limit.cpp)
+  target_include_directories(test_top_limit PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  target_compile_features(test_top_limit PUBLIC cxx_std_17)
   ament_add_gtest(test_lift_action test/test_lift_action.cpp)
   target_include_directories(test_lift_action PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
