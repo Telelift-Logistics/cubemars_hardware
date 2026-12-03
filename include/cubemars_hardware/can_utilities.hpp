@@ -1,6 +1,7 @@
 #ifndef CUBEMARS_HARDWARE__CAN_COMMANDS_HPP_
 #define CUBEMARS_HARDWARE__CAN_COMMANDS_HPP_
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -46,7 +47,20 @@ namespace cubemars_hardware
     struct JointLimits
     {
         double range{0.0};
+        /// Highest position allowed once calibrated: see effective_top_limit().
+        double top{0.0};
     };
+
+    /// @brief Top limit after calibration: the smaller of the stroke @p range
+    /// and the configured @p max_position. A missing (non-positive or not
+    /// finite) @p max_position leaves the full @p range.
+    inline double effective_top_limit(double range, double max_position)
+    {
+        if (std::isfinite(max_position) && max_position > 0.0) {
+            return std::min(range, max_position);
+        }
+        return range;
+    }
 
     // ---------------------------------------------------------------------------
     // Calibration phases
@@ -258,12 +272,20 @@ namespace cubemars_hardware
         return cmd;
     }
 
-    /// @brief Where calibration finishes after SET_MID_ZERO (reported frame):
-    /// the stored position when it is finite and within [0, range], else the
-    /// bottom (0).
-    inline double calibration_return_target(double stored, double range)
+    /// @brief Once calibrated, cap a position command at the top limit @p top.
+    /// Uncalibrated joints, or no top limit (non-positive), pass unchanged.
+    inline double clamp_position_to_top(double cmd, double top, bool calibrated)
     {
-        if (std::isfinite(stored) && stored >= 0.0 && stored <= range) return stored;
+        if (calibrated && top > 0.0 && cmd > top) return top;
+        return cmd;
+    }
+
+    /// @brief Where calibration finishes after SET_MID_ZERO (reported frame):
+    /// the stored position when it is finite and within [0, top], else the
+    /// bottom (0). @p top is the joint's top limit (see effective_top_limit()).
+    inline double calibration_return_target(double stored, double top)
+    {
+        if (std::isfinite(stored) && stored >= 0.0 && stored <= top) return stored;
         return 0.0;
     }
 

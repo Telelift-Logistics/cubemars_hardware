@@ -288,7 +288,17 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
 
     JointLimits jl;
     jl.range = std::max(0.0, get_joint_param_double(joint, "max_range", 0.0));
+    jl.top = effective_top_limit(jl.range, get_joint_param_double(joint, "max_position", 0.0));
     hardware_limits_.push_back(jl);
+    RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
+                "Joint %s: top limit %.4f (max_range %.4f)",
+                joint.name.c_str(), jl.top, jl.range);
+    if (jl.top < jl.range * 0.5) {
+      RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                  "Joint %s: top limit %.4f is below mid-stroke (%.4f); midpoint "
+                  "calibration still moves the lift to mid-stroke",
+                  joint.name.c_str(), jl.top, jl.range * 0.5);
+    }
 
     // mount_dir: param value 1 means "up is -ve in raw encoder frame"
     mount_dir_.emplace_back(get_joint_param_int(joint, "mount_dir", 0) != 1);
@@ -708,6 +718,8 @@ void CubeMarsSystemHardware::enter_calibration(std::size_t i)
   calibration_rt_[i].commanded_setpoint = cur_raw;
   motor_msgs_[i].is_calibrated = false;
   motor_msgs_[i].calibrate = true;
+  // Pick up a stored position changed in the DB since it was last loaded.
+  reload_stored_requested_.store(true);
 
   set_phase(i, CalibrationPhase::FIND_ROOT);
   RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
@@ -962,12 +974,12 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       {
         const double stored = stored_positions_[i].load();
         rt.commanded_setpoint =
-          calibration_return_target(stored, hardware_limits_[i].range);
+          calibration_return_target(stored, hardware_limits_[i].top);
         rt.target_position = rt.commanded_setpoint;
         if (rt.commanded_setpoint != stored) {
           RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
-                      "Joint %zu: no valid stored position (%.4f); returning to bottom",
-                      i, stored);
+                      "Joint %zu: stored position %.4f not within [0, %.4f]; returning to bottom",
+                      i, stored, hardware_limits_[i].top);
         }
       }
       set_phase(i, CalibrationPhase::RETURN_TO_HOME);
@@ -1520,8 +1532,10 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
 
       case POSITION_LOOP: {
         if (std::isnan(hw_commands_positions_[i])) break;
+        const double capped = clamp_position_to_top(
+          hw_commands_positions_[i], hardware_limits_[i].top, motor_msgs_[i].is_calibrated);
         double pos_cmd = clamp_position_at_lower_limit(
-          hw_commands_positions_[i], hw_states_positions_[i], at_lower_limit);
+          capped, hw_states_positions_[i], at_lower_limit);
         // Add the offset in output units, convert to output radians via the
         // lead-screw factor (if meters), then scale to wire centidegree-LSB.
         const double dir_up = mount_dir_[i] ? +1.0 : -1.0;
@@ -1548,10 +1562,10 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
         const double dir_up = mount_dir_[i] ? +1.0 : -1.0;
         double cmd = hw_commands_positions_[i];
 
-        // Operational clamp: post-calibration, valid range is [0, range].
-        if (motor_msgs_[i].is_calibrated && hardware_limits_[i].range > 0.0) {
+        // Operational clamp: post-calibration, valid range is [0, top].
+        if (motor_msgs_[i].is_calibrated && hardware_limits_[i].top > 0.0) {
           if (cmd < 0.0) cmd = 0.0;
-          if (cmd > hardware_limits_[i].range) cmd = hardware_limits_[i].range;
+          cmd = clamp_position_to_top(cmd, hardware_limits_[i].top, true);
         }
         // At the lower limit, do not command below the current position.
         cmd = clamp_position_at_lower_limit(cmd, hw_states_positions_[i], at_lower_limit);
@@ -2137,6 +2151,33 @@ void CubeMarsSystemHardware::execute_lift_goal(
     : finish(Result::ERROR_FAILED, "Motor state not applied for:" + failed);
 }
 
+void CubeMarsSystemHardware::request_stored_lift_state()
+{
+  lift_state_request_pending_ = true;
+  lift_state_request_sent_ = std::chrono::steady_clock::now();
+  db_get_lift_state_client_->async_send_request(
+    std::make_shared<DBGetLiftState::Request>(),
+    [this](rclcpp::Client<DBGetLiftState>::SharedFuture future) {
+      lift_state_request_pending_ = false;
+      lift_state_loaded_ = true;
+      const auto response = future.get();
+      if (!response->result.success) {
+        RCLCPP_WARN(node_->get_logger(), "No stored lift position: %s",
+                    response->result.error_msg.c_str());
+        return;
+      }
+      const auto & js = response->state.joint_state;
+      for (std::size_t k = 0; k < js.name.size() && k < js.position.size(); ++k) {
+        for (std::size_t i = 0; i < info_.joints.size(); ++i) {
+          if (info_.joints[i].name != js.name[k]) continue;
+          stored_positions_[i].store(js.position[k]);
+          RCLCPP_INFO(node_->get_logger(), "Loaded stored position %.4f for %s",
+                      js.position[k], js.name[k].c_str());
+        }
+      }
+    });
+}
+
 void CubeMarsSystemHardware::sync_lift_state()
 {
   // One request in flight at a time. A server that vanished mid-request never
@@ -2159,30 +2200,20 @@ void CubeMarsSystemHardware::sync_lift_state()
                            global_cfg_.db_get_lift_state_service.c_str());
       return;
     }
-    lift_state_request_pending_ = true;
-    lift_state_request_sent_ = std::chrono::steady_clock::now();
-    db_get_lift_state_client_->async_send_request(
-      std::make_shared<DBGetLiftState::Request>(),
-      [this](rclcpp::Client<DBGetLiftState>::SharedFuture future) {
-        lift_state_request_pending_ = false;
-        lift_state_loaded_ = true;
-        const auto response = future.get();
-        if (!response->result.success) {
-          RCLCPP_WARN(node_->get_logger(), "No stored lift position: %s",
-                      response->result.error_msg.c_str());
-          return;
-        }
-        const auto & js = response->state.joint_state;
-        for (std::size_t k = 0; k < js.name.size() && k < js.position.size(); ++k) {
-          for (std::size_t i = 0; i < info_.joints.size(); ++i) {
-            if (info_.joints[i].name != js.name[k]) continue;
-            stored_positions_[i].store(js.position[k]);
-            RCLCPP_INFO(node_->get_logger(), "Loaded stored position %.4f for %s",
-                        js.position[k], js.name[k].c_str());
-          }
-        }
-      });
+    request_stored_lift_state();
     return;
+  }
+
+  // A calibration started: reload, so a stored position changed in the DB
+  // decides where it finishes. Nothing is saved while calibrating.
+  if (reload_stored_requested_.exchange(false)) {
+    if (db_get_lift_state_client_->service_is_ready()) {
+      request_stored_lift_state();
+      return;
+    }
+    RCLCPP_WARN(node_->get_logger(),
+                "%s not ready; calibration uses the last loaded stored position",
+                global_cfg_.db_get_lift_state_service.c_str());
   }
 
   // Persist the first calibrated joint whose position moved beyond tolerance.

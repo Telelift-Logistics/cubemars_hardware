@@ -23,6 +23,15 @@ TEST(CalibrationReturnTarget, FallsBackToBottomWhenOutOfRange)
   EXPECT_DOUBLE_EQ(calibration_return_target(0.51, 0.5), 0.0);
 }
 
+TEST(CalibrationReturnTarget, FallsBackToBottomAboveATopLimitBelowTheStroke)
+{
+  // Stroke 0.08, max_position 0.06: a stored 0.075 is within the stroke but
+  // above the top limit, so calibration finishes at the bottom.
+  const double top = cubemars_hardware::effective_top_limit(0.08, 0.06);
+  EXPECT_DOUBLE_EQ(calibration_return_target(0.075, top), 0.0);
+  EXPECT_DOUBLE_EQ(calibration_return_target(0.04, top), 0.04);
+}
+
 TEST(CalibrationReturnTarget, FallsBackToBottomWhenNotFinite)
 {
   EXPECT_DOUBLE_EQ(

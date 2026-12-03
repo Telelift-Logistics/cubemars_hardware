@@ -231,6 +231,9 @@ private:
   bool lift_state_loaded_{false};
   bool lift_state_request_pending_{false};
   std::chrono::steady_clock::time_point lift_state_request_sent_{};
+  /// @brief Set by enter_calibration (RT thread) so sync_lift_state (node
+  /// thread) reloads the stored position, picking up a change made in the DB.
+  std::atomic<bool> reload_stored_requested_{false};
 
   // ---- trolley sensor override during calibration (safety node) ----
   rclcpp::Client<univan_control_msgs::srv::SetSafetyState>::SharedPtr safety_state_client_;
@@ -282,6 +285,8 @@ private:
   /// @brief Periodic (node thread): load the stored lift position once, then
   /// persist the current calibrated position whenever it changes.
   void sync_lift_state();
+  /// @brief Request the stored lift position from the DB (node thread).
+  void request_stored_lift_state();
 
   /// @brief Keeps the safety node's trolley sensor override on while a calibration runs
   /// (SAFE_ENABLE_MAGNETIC_SENSORS) and clears it afterwards
