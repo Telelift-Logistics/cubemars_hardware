@@ -179,6 +179,23 @@ namespace cubemars_hardware
         /// threshold. Set <= 0 to disable torque detection.
         double stall_torque{0.0};
 
+        /// How long the joint must stay within position_tolerance of its target,
+        /// and nearly still, before an arrival counts (see settled_at()).
+        std::chrono::milliseconds settle{100};
+
+        /// Distance (reported units) by which the calibrated 0 lies below the
+        /// bottom origin, i.e. below where the limit sensor activated, so the
+        /// sensor is solidly active at 0 rather than on its edge. The joint must
+        /// have at least this much travel below the sensor edge.
+        double bottom_margin{0.0005};
+
+        /// Calibrated lowering: when the lift settles at 0 without the bottom
+        /// sensor, step down by lower_seek_step per step_period, at most
+        /// lower_seek_distance below 0, until the sensor activates.
+        /// lower_seek_distance 0 disables the search.
+        double lower_seek_step{0.0002};
+        double lower_seek_distance{0.003};
+
         /// Per-phase timeout. If a single phase does not progress within this
         /// duration the joint is marked FAILED.
         std::chrono::seconds phase_timeout{10};
@@ -222,12 +239,27 @@ namespace cubemars_hardware
         double commanded_setpoint{0.0}; // raw-frame setpoint being driven to
         std::chrono::steady_clock::time_point mode_wait_started{}; // epoch = not waiting for position mode
         std::uint16_t retry_count{0};   // out-of-range retries used this run
+        // Since when the joint has been settled at its target; epoch = not settled.
+        std::chrono::steady_clock::time_point settle_since{};
+        // Raw position of the midpoint origin in the bottom-origin frame, measured
+        // when SET_MID_ZERO zeroes there; NaN until then.
+        double mid_raw{std::numeric_limits<double>::quiet_NaN()};
         // Where this run finishes (reported frame); NaN until SET_MID_ZERO picks it.
         double target_position{std::numeric_limits<double>::quiet_NaN()};
         // This run lowers the lift instead of calibrating it.
         bool lowering{false};
         // Lowering a calibrated lift: drive to reported 0 rather than search.
         bool lower_to_zero{false};
+        // Calibrated lowering: the bottom sensor was active when it began, so no
+        // activation edge can be seen to re-reference the zero.
+        bool sensor_at_start{false};
+        // Calibrated lowering: the zero was re-referenced (once per lowering).
+        bool rereferenced{false};
+        // Calibrated lowering: searching below 0 for the sensor, at seek_setpoint
+        // (reported frame); seek_failed once the search gave up.
+        bool seeking{false};
+        bool seek_failed{false};
+        double seek_setpoint{0.0};
         // Search start (offset frame) of an uncalibrated lowering, to bound its travel.
         double lower_start{0.0};
         // After a calibration or lowering ends, ignore the controller's position
@@ -242,18 +274,45 @@ namespace cubemars_hardware
     // Lower-limit sensor decision helpers (pure, unit-testable)
     // ---------------------------------------------------------------------------
 
-    /// @brief Debounced activation of a lower-limit sensor. Updates @p count in
-    /// place and returns whether the limit is asserted. Activation requires
-    /// @p frames consecutive active readings; a single inactive reading clears
-    /// (immediate deactivation) and resets the count.
-    inline bool limit_debounce_update(int & count, int frames, bool active_reading)
+    /// @brief Debounce state of one lower-limit sensor.
+    struct LimitDebounce
+    {
+        int active{0};    // consecutive active readings
+        int inactive{0};  // consecutive inactive readings
+        bool asserted{false};
+    };
+
+    /// @brief Debounced lower-limit sensor. Updates @p d and returns whether
+    /// the limit is asserted: activation requires @p assert_frames consecutive
+    /// active readings, release @p release_frames consecutive inactive ones, so
+    /// a sensor sitting on its edge does not chatter. Holding the limit a few
+    /// frames longer is safe: it only blocks motion toward the limit.
+    inline bool limit_debounce_update(
+        LimitDebounce & d, int assert_frames, int release_frames, bool active_reading)
     {
         if (active_reading) {
-            if (count < frames) ++count;
-            return count >= frames;
+            d.inactive = 0;
+            if (d.active < assert_frames) ++d.active;
+            if (d.active >= assert_frames) d.asserted = true;
+        } else {
+            d.active = 0;
+            if (d.inactive < release_frames) ++d.inactive;
+            if (d.inactive >= release_frames) d.asserted = false;
         }
-        count = 0;
-        return false;
+        return d.asserted;
+    }
+
+    /// @brief Position floor while at the lower limit, latched where the limit
+    /// was first asserted so it does not follow the lift down. @p latched (NaN
+    /// = none) is updated in place; returns it.
+    inline double latch_limit_floor(double & latched, bool at_limit, double pos)
+    {
+        if (!at_limit) {
+            latched = std::numeric_limits<double>::quiet_NaN();
+        } else if (std::isnan(latched)) {
+            latched = pos;
+        }
+        return latched;
     }
 
     /// @brief While at the lower limit, forbid commanding a position below the
@@ -270,6 +329,47 @@ namespace cubemars_hardware
     {
         if (at_limit && cmd < 0.0) return 0.0;
         return cmd;
+    }
+
+    /// @brief Floor for a position command while at the lower limit: the
+    /// position @p pos (current or latched). A calibrated joint may still travel
+    /// down to its 0, which lies below the sensor edge (see
+    /// CalibrationConfig::bottom_margin); its command is floored at 0 elsewhere.
+    inline double lower_limit_floor(double pos, bool calibrated)
+    {
+        return calibrated ? std::min(pos, 0.0) : pos;
+    }
+
+    /// @brief Encoder offset after calibration (raw output units). The bottom
+    /// origin (raw 0 when it was set) is where the limit sensor activated;
+    /// @p mid_raw is the raw position, in that frame, where the encoder was
+    /// re-zeroed afterwards (0 when it was not). The result puts reported 0
+    /// @p margin below the bottom origin:
+    ///   reported = (raw - offset) * dir_up, raw at bottom origin = -mid_raw.
+    inline double calibration_offset(double mid_raw, double dir_up, double margin)
+    {
+        return -mid_raw - dir_up * margin;
+    }
+
+    /// @brief Correction (reported units) that re-references the zero so the
+    /// bottom sensor's activation edge, seen at @p edge_pos, reads @p margin
+    /// (see CalibrationConfig::bottom_margin). NaN when @p edge_pos is unknown or
+    /// the correction exceeds @p max_correction (a sensor or encoder fault, not
+    /// drift: keep the calibration). Apply as enc_offs_ += dir_up * correction.
+    inline double sensor_rereference(double edge_pos, double margin, double max_correction)
+    {
+        if (!std::isfinite(edge_pos)) return std::numeric_limits<double>::quiet_NaN();
+        const double correction = edge_pos - margin;
+        return std::abs(correction) <= max_correction
+          ? correction : std::numeric_limits<double>::quiet_NaN();
+    }
+
+    /// @brief Next setpoint of the search below 0 for the bottom sensor:
+    /// @p setpoint lowered by @p step, or NaN once that would pass -@p distance.
+    inline double next_seek_setpoint(double setpoint, double step, double distance)
+    {
+        const double next = setpoint - step;
+        return next < -distance - 1e-12 ? std::numeric_limits<double>::quiet_NaN() : next;
     }
 
     /// @brief Once calibrated, cap a position command at the top limit @p top.
@@ -289,16 +389,49 @@ namespace cubemars_hardware
         return 0.0;
     }
 
-    /// @brief Whether a hold on the controller's position command ends: the
-    /// command changed from @p held_command (its value when the hold began, NaN
-    /// meaning none) or is within @p tolerance of @p hold_target (where the
-    /// lift was left). A NaN @p command is no command, which keeps the hold.
-    inline bool command_hold_released(
+    /// @brief Whether a joint has arrived at @p target and stopped: |@p pos -
+    /// @p target| < @p tol and |@p vel| <= @p tol per second, held continuously
+    /// for @p settle. @p since tracks when that began (epoch = not settled) and
+    /// is reset whenever the condition breaks. A NaN position never settles.
+    inline bool settled_at(
+        double pos, double vel, double target, double tol,
+        std::chrono::steady_clock::time_point now,
+        std::chrono::steady_clock::time_point & since, std::chrono::milliseconds settle)
+    {
+        const bool inside = std::isfinite(pos) && std::abs(pos - target) < tol &&
+                            std::isfinite(vel) && std::abs(vel) <= tol;
+        if (!inside) {
+            since = {};
+            return false;
+        }
+        if (since.time_since_epoch().count() == 0) since = now;
+        return now - since >= settle;
+    }
+
+    /// @brief What write() does with the controller's position command while a
+    /// hold is active (after a calibration or lowering).
+    enum struct HoldAction : std::uint8_t
+    {
+        KEEP,     // send nothing; the motor keeps the target it was given
+        SNAP,     // send the hold target instead of the command; the hold continues
+        RELEASE,  // end the hold and follow the command
+    };
+
+    /// @brief Decide the hold action for @p command. A command within
+    /// @p tolerance of @p hold_target (where the lift was left) is treated as
+    /// that target, so a near-miss re-seed (e.g. the position read while the
+    /// lift was still settling) cannot park the lift short of it. A NaN command
+    /// (none) or the unchanged @p held_command (its value when the hold began,
+    /// NaN meaning none) keeps the hold; any other command releases it.
+    inline HoldAction command_hold_action(
         double command, double held_command, double hold_target, double tolerance)
     {
-        if (std::isnan(command)) return false;
-        if (std::isfinite(hold_target) && std::abs(command - hold_target) < tolerance) return true;
-        return std::isnan(held_command) || command != held_command;
+        if (std::isnan(command)) return HoldAction::KEEP;
+        if (std::isfinite(hold_target) && std::abs(command - hold_target) < tolerance) {
+            return HoldAction::SNAP;
+        }
+        if (!std::isnan(held_command) && command == held_command) return HoldAction::KEEP;
+        return HoldAction::RELEASE;
     }
 
     /// @brief Return true if Function Block is in RUN state else FALSE

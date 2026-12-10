@@ -164,6 +164,8 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
       (get_hw_param_int(info_, "auto_recalibrate_on_power_restore", 0) == 1);
     global_cfg_.limit_debounce_frames =
       std::max(1, get_hw_param_int(info_, "limit_debounce_frames", 2));
+    global_cfg_.limit_release_frames =
+      std::max(1, get_hw_param_int(info_, "limit_release_frames", 3));
   }
 
   // -------------------- resize per-joint vectors --------------------
@@ -197,7 +199,8 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
   calibration_rt_.assign(n, CalibrationRuntime{});
   last_telemetry_.assign(n, std::chrono::steady_clock::time_point{});
   good_frames_since_offline_.assign(n, 0);
-  limit_active_count_.assign(n, 0);
+  limit_debounce_.assign(n, LimitDebounce{});
+  limit_floor_.assign(n, std::numeric_limits<double>::quiet_NaN());
 
   // -------------------- per-joint parameters --------------------
   for (const hardware_interface::ComponentInfo & joint : info_.joints) {
@@ -319,6 +322,15 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
     cfg.position_tolerance =
       get_joint_param_double(joint, "calibration_position_tolerance",
                              cfg.position_tolerance);
+    cfg.settle = std::chrono::milliseconds(static_cast<long>(std::max(0.0,
+      get_joint_param_double(joint, "calibration_settle_ms",
+                             static_cast<double>(cfg.settle.count())))));
+    cfg.bottom_margin = std::max(0.0,
+      get_joint_param_double(joint, "calibration_bottom_margin", cfg.bottom_margin));
+    cfg.lower_seek_step =
+      get_joint_param_double(joint, "lower_seek_step", cfg.lower_seek_step);
+    cfg.lower_seek_distance = std::max(0.0,
+      get_joint_param_double(joint, "lower_seek_distance", cfg.lower_seek_distance));
     cfg.stall_torque =
       get_joint_param_double(joint, "calibration_stall_torque", cfg.stall_torque);
 
@@ -350,6 +362,12 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
           "Joint %s: calibration_search_step (%f) is large relative to range (%f); "
           "consider reducing for safety",
           joint.name.c_str(), cfg.search_step, jl.range);
+      }
+      if (cfg.lower_seek_step <= 0.0) {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("CubeMarsSystemHardware"),
+          "Joint %s: lower_seek_step must be > 0", joint.name.c_str());
+        return hardware_interface::CallbackReturn::ERROR;
       }
       if (cfg.position_tolerance <= 0.0) {
         RCLCPP_ERROR(
@@ -738,6 +756,7 @@ void CubeMarsSystemHardware::set_phase(std::size_t i, CalibrationPhase p)
   calibration_rt_[i].phase_started = now;
   calibration_rt_[i].last_step = now;
   calibration_rt_[i].limit_sensor_seen = false;
+  calibration_rt_[i].settle_since = {};
 }
 
 void CubeMarsSystemHardware::issue_zero_command(std::size_t i)
@@ -782,6 +801,7 @@ void CubeMarsSystemHardware::enter_lowering(std::size_t i)
   auto & rt = calibration_rt_[i];
   rt.lowering = true;
   rt.lower_to_zero = motor_msgs_[i].is_calibrated;
+  rt.sensor_at_start = (i < 64) && (((limit_active_mask_.load() >> i) & 1ULL) != 0ULL);
   motor_msgs_[i].calibrate = true;
   set_phase(i, CalibrationPhase::LOWERING);
 
@@ -897,18 +917,18 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       }
       // Settle elapsed — encoder now reads ~0 at the bottom.
       if (!zero_at_midpoint_[i]) {
-        // Bottom-only strategy: the hard stop is the operational zero. enc_offs_
-        // stays 0 (reported == raw), and the lift is already here, so there is
-        // no second move — calibration is complete. Trades int16 headroom (raw
+        // Bottom-only strategy: the bottom is the operational zero, bottom_margin
+        // below the origin (reported == raw up to that margin). The controller
+        // takes the lift the last bit down to 0. Trades int16 headroom (raw
         // spans [0, range] instead of +/- half_range) for a shorter, safer run.
-        enc_offs_[i] = 0.0;
+        enc_offs_[i] = calibration_offset(0.0, dir_up, cfg.bottom_margin);
         rt.target_position = 0.0;
         motor_msgs_[i].is_calibrated = true;
         motor_msgs_[i].calibrate = false;
         set_phase(i, CalibrationPhase::DONE);
         hold_controller_command(i, 0.0);
         RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
-                    "Joint %zu: calibration DONE (bottom zero, enc_off=0.0)", i);
+                    "Joint %zu: calibration DONE (bottom zero, enc_off=%.5f)", i, enc_offs_[i]);
         return std::numeric_limits<double>::quiet_NaN();
       }
       // Midpoint strategy: stage the midpoint setpoint and keep centering.
@@ -940,7 +960,11 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       const double err = std::abs(rt.commanded_setpoint) - std::abs(hw_states_positions_[i]);
       RCLCPP_INFO_THROTTLE(rclcpp::get_logger("CubeMarsSystemHardware"), *node_->get_clock(), 500,
                   "Commanded pos: %f Cur pos: %f Err: %f", rt.commanded_setpoint, hw_states_positions_[i], err);
-      if (std::abs(err) < cfg.position_tolerance) {
+      // Zero only once the lift has stopped: the origin is set where it stands.
+      if (settled_at(std::abs(hw_states_positions_[i]), hw_states_velocities_[i],
+                     std::abs(rt.commanded_setpoint), cfg.position_tolerance,
+                     now, rt.settle_since, cfg.settle))
+      {
         set_phase(i, CalibrationPhase::SET_MID_ZERO);
         return std::numeric_limits<double>::quiet_NaN();
       }
@@ -959,15 +983,21 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       // First entry: issue the zero command and return. Subsequent entries
       // gated by settle window (see SET_BOTTOM_ZERO).
       if (rt.zero_issued < rt.phase_started) {
+        // The lift is settled (FIND_MIDSECTION): record where it is, in the
+        // bottom-origin raw frame (enc_offs_ == 0), before zeroing here.
+        rt.mid_raw = std::isnan(hw_states_positions_[i])
+          ? dir_up * half_range
+          : hw_states_positions_[i] * dir_up;
         issue_zero_command(i);
         return std::numeric_limits<double>::quiet_NaN();
       }
-      // Compute the offset. After zeroing at the midpoint, raw encoder == 0
-      // physically corresponds to the midpoint. We want reported position
-      // == 0 at the *bottom*, so reported = raw - offset, and at the bottom:
-      //   raw at bottom = -dir_up * half_range
-      //   reported = 0  =>  offset = -dir_up * half_range
-      enc_offs_[i] = -dir_up * half_range;
+      // Compute the offset from the measured midpoint rather than the nominal
+      // half_range: FIND_MIDSECTION stops anywhere within position_tolerance.
+      // Reported 0 then lies bottom_margin below the bottom origin.
+      enc_offs_[i] = calibration_offset(rt.mid_raw, dir_up, cfg.bottom_margin);
+      RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
+                  "Joint %zu: midpoint zeroed at %.5f (nominal %.5f), enc_off=%.5f",
+                  i, rt.mid_raw, dir_up * half_range, enc_offs_[i]);
       // Finish at the last stored lift position (reported frame) instead of
       // the bottom, saving the move back up. Without a usable stored position,
       // fall back to the bottom (reported 0).
@@ -990,7 +1020,9 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       // hw_states_positions_[i] is in the reported (offset-applied) frame
       // at this point, as is the target staged in commanded_setpoint.
       const double err = hw_states_positions_[i] - rt.commanded_setpoint;
-      if (std::abs(err) < cfg.position_tolerance) {
+      if (settled_at(hw_states_positions_[i], hw_states_velocities_[i], rt.commanded_setpoint,
+                     cfg.position_tolerance, now, rt.settle_since, cfg.settle))
+      {
         motor_msgs_[i].is_calibrated = true;
         motor_msgs_[i].calibrate = false;
         set_phase(i, CalibrationPhase::DONE);
@@ -1013,15 +1045,80 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
 
     case CalibrationPhase::LOWERING: {
       if (rt.lower_to_zero) {
-        // Calibrated: drive to reported 0, stopping early at the limit sensor.
-        // The controller takes over from position 0 once LOWERED.
-        if (std::abs(hw_states_positions_[i]) < cfg.position_tolerance || rt.limit_sensor_seen) {
-          motor_msgs_[i].calibrate = false;
-          set_phase(i, CalibrationPhase::LOWERED);
-          hold_controller_command(i, 0.0);
-          RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
-                      "Joint %zu: lowered to %.4f", i, hw_states_positions_[i]);
-          return std::numeric_limits<double>::quiet_NaN();
+        // Calibrated: drive to reported 0, which lies bottom_margin below the
+        // bottom sensor's edge, and confirm the bottom with the sensor. The
+        // controller takes over from position 0 once LOWERED, so finish only
+        // after the lift has stopped there.
+        const bool sensor_used =
+          global_cfg_.use_limit_sensor && !cfg.gpio_bottom_sensor_ifc_name.empty();
+        const bool sensor_now =
+          (i < 64) && (((limit_active_mask_.load() >> i) & 1ULL) != 0ULL);
+
+        // The sensor activated during this lowering: its edge is bottom_margin
+        // above 0. Re-reference the zero there once, correcting drift.
+        if (sensor_used && !rt.sensor_at_start && !rt.rereferenced && rt.limit_sensor_seen) {
+          rt.rereferenced = true;
+          const double correction = sensor_rereference(
+            hw_states_positions_[i], cfg.bottom_margin,
+            cfg.lower_seek_distance + cfg.bottom_margin);
+          if (std::isnan(correction)) {
+            RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: bottom sensor activated at %.5f, too far from %.5f; "
+                        "zero not re-referenced", i, hw_states_positions_[i], cfg.bottom_margin);
+          } else {
+            enc_offs_[i] += dir_up * correction;
+            rt.seeking = false;
+            rt.settle_since = {};
+            RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: bottom sensor activated at %.5f (expected %.5f); zero "
+                        "re-referenced by %.5f (enc_off=%.5f)", i, hw_states_positions_[i],
+                        cfg.bottom_margin, correction, enc_offs_[i]);
+            // hw_states_positions_ is in the old frame until the next read().
+            return 0.0;
+          }
+        }
+
+        const double target = rt.seeking ? rt.seek_setpoint : 0.0;
+        if (settled_at(hw_states_positions_[i], hw_states_velocities_[i], target,
+                       cfg.position_tolerance, now, rt.settle_since, cfg.settle))
+        {
+          if (!sensor_used || sensor_now || rt.seek_failed || cfg.lower_seek_distance <= 0.0) {
+            motor_msgs_[i].calibrate = false;
+            set_phase(i, CalibrationPhase::LOWERED);
+            hold_controller_command(i, 0.0);
+            RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: lowered to %.5f (bottom sensor %s)", i,
+                        hw_states_positions_[i], sensor_now ? "active" : "inactive");
+            return std::numeric_limits<double>::quiet_NaN();
+          }
+          if (!rt.seeking) {
+            // Settled at 0 without the sensor: search below 0 for its edge.
+            rt.seeking = true;
+            rt.seek_setpoint = 0.0;
+            rt.sensor_at_start = false;
+            rt.limit_sensor_seen = false;
+            rt.phase_started = now;
+            RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: bottom sensor inactive at 0; searching up to %.5f below",
+                        i, cfg.lower_seek_distance);
+          }
+        }
+        if (rt.seeking && now - rt.last_step >= cfg.step_period) {
+          rt.last_step = now;
+          const double next = next_seek_setpoint(
+            rt.seek_setpoint, cfg.lower_seek_step, cfg.lower_seek_distance);
+          if (std::isnan(next)) {
+            // Not found: go back to 0 and finish there.
+            rt.seeking = false;
+            rt.seek_failed = true;
+            rt.settle_since = {};
+            RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: bottom sensor not found within %.5f below 0; "
+                        "finishing at 0 without it", i, cfg.lower_seek_distance);
+          } else {
+            rt.seek_setpoint = next;
+            rt.settle_since = {};
+          }
         }
         if (now - rt.phase_started >= cfg.phase_timeout) {
           RCLCPP_ERROR(rclcpp::get_logger("CubeMarsSystemHardware"),
@@ -1029,7 +1126,9 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
           set_phase(i, CalibrationPhase::FAILED);
           return std::numeric_limits<double>::quiet_NaN();
         }
-        return 0.0;  // reported frame; the write path adds enc_offs_
+        // Reported frame: the write path only adds enc_offs_, so apply the
+        // mount direction here (see RETURN_TO_HOME).
+        return rt.seeking ? dir_up * rt.seek_setpoint : 0.0;
       }
 
       // Uncalibrated: step down until the bottom is detected, as in FIND_ROOT.
@@ -1344,6 +1443,8 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
       is_calibration_running_.load() && motor_msgs_[i].calibrate;
 
     if (joint_calibrating) {
+      // The routine may move or re-reference the joint: re-latch afterwards.
+      limit_floor_[i] = std::numeric_limits<double>::quiet_NaN();
       // A phase already marked FAILED (e.g. by read()'s fault handler) aborts
       // immediately, independent of control mode.
       if (calibration_rt_[i].phase == CalibrationPhase::FAILED) {
@@ -1461,21 +1562,26 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
 
     // ---- Hold after a calibration or lowering ----
     // The position controller keeps re-sending its last command, e.g. the
-    // height before a lowering. Ignore it until it changes or matches where
-    // the lift was left; any other control mode ends the hold.
+    // height before a lowering. Ignore it until it changes; a command within
+    // tolerance of where the lift was left is replaced by that exact target
+    // (see command_hold_action). Any other control mode ends the hold.
+    double pos_command = hw_commands_positions_[i];
     if (calibration_rt_[i].hold) {
       auto & hold_rt = calibration_rt_[i];
       const bool position_mode =
         control_mode_[i] == POSITION_SPEED_LOOP || control_mode_[i] == POSITION_LOOP;
-      if (position_mode && !command_hold_released(
-          hw_commands_positions_[i], hold_rt.held_command, hold_rt.hold_target,
-          calibration_cfg_[i].position_tolerance))
-      {
-        continue;
+      const HoldAction action = position_mode
+        ? command_hold_action(hw_commands_positions_[i], hold_rt.held_command,
+                              hold_rt.hold_target, calibration_cfg_[i].position_tolerance)
+        : HoldAction::RELEASE;
+      if (action == HoldAction::KEEP) continue;
+      if (action == HoldAction::SNAP) {
+        pos_command = hold_rt.hold_target;
+      } else {
+        hold_rt.hold = false;
+        RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
+                    "Joint %zu: following the controller command again", i);
       }
-      hold_rt.hold = false;
-      RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
-                  "Joint %zu: following the controller command again", i);
     }
 
     // ---- Normal operation ----
@@ -1483,9 +1589,14 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
     // inhibit commands that would drive the joint further toward the limit
     // (downward), evaluated in the controller/reported command frame — a
     // decreasing position, negative velocity, or negative effort. Motion away
-    // from the limit passes unchanged. Non-latching: clears with the sensor.
+    // from the limit passes unchanged. Clears when the debounced sensor releases.
     const bool at_lower_limit =
       (i < 64) && (((limit_active_mask_.load() >> i) & 1ULL) != 0ULL);
+    // Position floor latched where the limit asserted (not the live position,
+    // which would follow the lift down while it decelerates).
+    const double limit_floor = lower_limit_floor(
+      latch_limit_floor(limit_floor_[i], at_lower_limit, hw_states_positions_[i]),
+      motor_msgs_[i].is_calibrated);
 
     switch (control_mode_[i])
     {
@@ -1531,11 +1642,11 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
       }
 
       case POSITION_LOOP: {
-        if (std::isnan(hw_commands_positions_[i])) break;
+        if (std::isnan(pos_command)) break;
         const double capped = clamp_position_to_top(
-          hw_commands_positions_[i], hardware_limits_[i].top, motor_msgs_[i].is_calibrated);
+          pos_command, hardware_limits_[i].top, motor_msgs_[i].is_calibrated);
         double pos_cmd = clamp_position_at_lower_limit(
-          capped, hw_states_positions_[i], at_lower_limit);
+          capped, limit_floor, at_lower_limit);
         // Add the offset in output units, convert to output radians via the
         // lead-screw factor (if meters), then scale to wire centidegree-LSB.
         const double dir_up = mount_dir_[i] ? +1.0 : -1.0;
@@ -1558,9 +1669,9 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
       }
 
       case POSITION_SPEED_LOOP: {
-        if (std::isnan(hw_commands_positions_[i])) break;
+        if (std::isnan(pos_command)) break;
         const double dir_up = mount_dir_[i] ? +1.0 : -1.0;
-        double cmd = hw_commands_positions_[i];
+        double cmd = pos_command;
 
         // Operational clamp: post-calibration, valid range is [0, top].
         if (motor_msgs_[i].is_calibrated && hardware_limits_[i].top > 0.0) {
@@ -1568,7 +1679,8 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
           cmd = clamp_position_to_top(cmd, hardware_limits_[i].top, true);
         }
         // At the lower limit, do not command below the current position.
-        cmd = clamp_position_at_lower_limit(cmd, hw_states_positions_[i], at_lower_limit);
+        cmd = clamp_position_at_lower_limit(
+          cmd, limit_floor, at_lower_limit);
         cmd = cmd * dir_up;
         // Add the offset in output units, convert to output radians via the
         // lead-screw factor (if meters), then scale to wire centidegree-LSB.
@@ -1781,7 +1893,7 @@ void CubeMarsSystemHardware::process_gpio_message(const ControlMessage & msg)
     const std::string & grp_name = msg.interface_groups[g];
     const auto & ifc_values = msg.interface_values[g];
     
-    // Limit Sensor Handling (debounced activation, immediate deactivation)
+    // Limit Sensor Handling (debounced activation and release)
     for (std::size_t i = 0; i < info_.joints.size(); ++i) {
       const auto & cfg = calibration_cfg_[i];
       if (cfg.gpio_sensor_group_name.empty() || cfg.gpio_top_sensor_ifc_name.empty() ||
@@ -1794,13 +1906,13 @@ void CubeMarsSystemHardware::process_gpio_message(const ControlMessage & msg)
           gpio_top_sensor_seen_.store(check_fb_enabled(static_cast<uint8_t>(ifc_values.values[t])));
         }
         if (ifc_values.interface_names[t] == cfg.gpio_bottom_sensor_ifc_name) {
-          // Assert the limit only after
-          // limit_debounce_frames consecutive active readings (filters bounce);
-          // clear immediately on the first inactive reading so motion away from
-          // the limit is never held back.
+          // Assert the limit after limit_debounce_frames consecutive active
+          // readings and release it after limit_release_frames inactive ones
+          // (filters bounce and edge chatter both ways).
           const std::uint64_t bit = (i < 64) ? (1ULL << i) : 0ULL;
           const bool asserted = limit_debounce_update(
-            limit_active_count_[i], global_cfg_.limit_debounce_frames,
+            limit_debounce_[i], global_cfg_.limit_debounce_frames,
+            global_cfg_.limit_release_frames,
             check_fb_enabled(static_cast<uint8_t>(ifc_values.values[t])));
           if (asserted) {
             limit_active_mask_.fetch_or(bit);

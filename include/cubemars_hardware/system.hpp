@@ -372,8 +372,11 @@ private:
     bool auto_recalibrate_on_power_restore{true};
 
     /// Consecutive active lower-limit-sensor readings required before the limit
-    /// is asserted (debounce). Deactivation is immediate. 1 disables debounce.
+    /// is asserted (debounce). 1 disables debounce.
     int limit_debounce_frames{2};
+    /// Consecutive inactive lower-limit-sensor readings required before the
+    /// limit is released. 1 releases immediately.
+    int limit_release_frames{3};
   } global_cfg_;
 
   // ---- lift power state tracking ----
@@ -389,9 +392,12 @@ private:
   /// i is at its lower limit). Written by process_gpio_message (node thread),
   /// read by read()/write() (RT thread); atomic for that cross-thread access.
   std::atomic<std::uint64_t> limit_active_mask_{0};
-  /// @brief Per-joint consecutive active-reading count for debounce. Only
-  /// touched inside process_gpio_message (node thread).
-  std::vector<int> limit_active_count_;
+  /// @brief Per-joint debounce state. Only touched inside process_gpio_message
+  /// (node thread).
+  std::vector<LimitDebounce> limit_debounce_;
+  /// @brief Per-joint position floor latched when the lower limit asserted, NaN
+  /// when not at the limit. RT thread only (write()).
+  std::vector<double> limit_floor_;
 
   /// @brief Evaluate GPIO + telemetry timestamps and update lift_power_state_.
   /// Called from read() each cycle.
