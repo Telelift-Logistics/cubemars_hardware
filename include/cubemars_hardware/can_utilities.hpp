@@ -183,6 +183,12 @@ namespace cubemars_hardware
         /// and nearly still, before an arrival counts (see settled_at()).
         std::chrono::milliseconds settle{100};
 
+        /// Distance (reported units) by which the calibrated 0 lies below the
+        /// bottom origin, i.e. below where the limit sensor activated, so the
+        /// sensor is solidly active at 0 rather than on its edge. The joint must
+        /// have at least this much travel below the sensor edge.
+        double bottom_margin{0.0005};
+
         /// Per-phase timeout. If a single phase does not progress within this
         /// duration the joint is marked FAILED.
         std::chrono::seconds phase_timeout{10};
@@ -228,6 +234,9 @@ namespace cubemars_hardware
         std::uint16_t retry_count{0};   // out-of-range retries used this run
         // Since when the joint has been settled at its target; epoch = not settled.
         std::chrono::steady_clock::time_point settle_since{};
+        // Raw position of the midpoint origin in the bottom-origin frame, measured
+        // when SET_MID_ZERO zeroes there; NaN until then.
+        double mid_raw{std::numeric_limits<double>::quiet_NaN()};
         // Where this run finishes (reported frame); NaN until SET_MID_ZERO picks it.
         double target_position{std::numeric_limits<double>::quiet_NaN()};
         // This run lowers the lift instead of calibrating it.
@@ -276,6 +285,26 @@ namespace cubemars_hardware
     {
         if (at_limit && cmd < 0.0) return 0.0;
         return cmd;
+    }
+
+    /// @brief Floor for a position command while at the lower limit: the
+    /// position @p pos (current or latched). A calibrated joint may still travel
+    /// down to its 0, which lies below the sensor edge (see
+    /// CalibrationConfig::bottom_margin); its command is floored at 0 elsewhere.
+    inline double lower_limit_floor(double pos, bool calibrated)
+    {
+        return calibrated ? std::min(pos, 0.0) : pos;
+    }
+
+    /// @brief Encoder offset after calibration (raw output units). The bottom
+    /// origin (raw 0 when it was set) is where the limit sensor activated;
+    /// @p mid_raw is the raw position, in that frame, where the encoder was
+    /// re-zeroed afterwards (0 when it was not). The result puts reported 0
+    /// @p margin below the bottom origin:
+    ///   reported = (raw - offset) * dir_up, raw at bottom origin = -mid_raw.
+    inline double calibration_offset(double mid_raw, double dir_up, double margin)
+    {
+        return -mid_raw - dir_up * margin;
     }
 
     /// @brief Once calibrated, cap a position command at the top limit @p top.

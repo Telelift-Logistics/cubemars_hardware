@@ -322,6 +322,8 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
     cfg.settle = std::chrono::milliseconds(static_cast<long>(std::max(0.0,
       get_joint_param_double(joint, "calibration_settle_ms",
                              static_cast<double>(cfg.settle.count())))));
+    cfg.bottom_margin = std::max(0.0,
+      get_joint_param_double(joint, "calibration_bottom_margin", cfg.bottom_margin));
     cfg.stall_torque =
       get_joint_param_double(joint, "calibration_stall_torque", cfg.stall_torque);
 
@@ -901,18 +903,18 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       }
       // Settle elapsed — encoder now reads ~0 at the bottom.
       if (!zero_at_midpoint_[i]) {
-        // Bottom-only strategy: the hard stop is the operational zero. enc_offs_
-        // stays 0 (reported == raw), and the lift is already here, so there is
-        // no second move — calibration is complete. Trades int16 headroom (raw
+        // Bottom-only strategy: the bottom is the operational zero, bottom_margin
+        // below the origin (reported == raw up to that margin). The controller
+        // takes the lift the last bit down to 0. Trades int16 headroom (raw
         // spans [0, range] instead of +/- half_range) for a shorter, safer run.
-        enc_offs_[i] = 0.0;
+        enc_offs_[i] = calibration_offset(0.0, dir_up, cfg.bottom_margin);
         rt.target_position = 0.0;
         motor_msgs_[i].is_calibrated = true;
         motor_msgs_[i].calibrate = false;
         set_phase(i, CalibrationPhase::DONE);
         hold_controller_command(i, 0.0);
         RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
-                    "Joint %zu: calibration DONE (bottom zero, enc_off=0.0)", i);
+                    "Joint %zu: calibration DONE (bottom zero, enc_off=%.5f)", i, enc_offs_[i]);
         return std::numeric_limits<double>::quiet_NaN();
       }
       // Midpoint strategy: stage the midpoint setpoint and keep centering.
@@ -967,15 +969,21 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       // First entry: issue the zero command and return. Subsequent entries
       // gated by settle window (see SET_BOTTOM_ZERO).
       if (rt.zero_issued < rt.phase_started) {
+        // The lift is settled (FIND_MIDSECTION): record where it is, in the
+        // bottom-origin raw frame (enc_offs_ == 0), before zeroing here.
+        rt.mid_raw = std::isnan(hw_states_positions_[i])
+          ? dir_up * half_range
+          : hw_states_positions_[i] * dir_up;
         issue_zero_command(i);
         return std::numeric_limits<double>::quiet_NaN();
       }
-      // Compute the offset. After zeroing at the midpoint, raw encoder == 0
-      // physically corresponds to the midpoint. We want reported position
-      // == 0 at the *bottom*, so reported = raw - offset, and at the bottom:
-      //   raw at bottom = -dir_up * half_range
-      //   reported = 0  =>  offset = -dir_up * half_range
-      enc_offs_[i] = -dir_up * half_range;
+      // Compute the offset from the measured midpoint rather than the nominal
+      // half_range: FIND_MIDSECTION stops anywhere within position_tolerance.
+      // Reported 0 then lies bottom_margin below the bottom origin.
+      enc_offs_[i] = calibration_offset(rt.mid_raw, dir_up, cfg.bottom_margin);
+      RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
+                  "Joint %zu: midpoint zeroed at %.5f (nominal %.5f), enc_off=%.5f",
+                  i, rt.mid_raw, dir_up * half_range, enc_offs_[i]);
       // Finish at the last stored lift position (reported frame) instead of
       // the bottom, saving the move back up. Without a usable stored position,
       // fall back to the bottom (reported 0).
@@ -1554,7 +1562,8 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
         const double capped = clamp_position_to_top(
           pos_command, hardware_limits_[i].top, motor_msgs_[i].is_calibrated);
         double pos_cmd = clamp_position_at_lower_limit(
-          capped, hw_states_positions_[i], at_lower_limit);
+          capped, lower_limit_floor(hw_states_positions_[i], motor_msgs_[i].is_calibrated),
+          at_lower_limit);
         // Add the offset in output units, convert to output radians via the
         // lead-screw factor (if meters), then scale to wire centidegree-LSB.
         const double dir_up = mount_dir_[i] ? +1.0 : -1.0;
@@ -1587,7 +1596,9 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
           cmd = clamp_position_to_top(cmd, hardware_limits_[i].top, true);
         }
         // At the lower limit, do not command below the current position.
-        cmd = clamp_position_at_lower_limit(cmd, hw_states_positions_[i], at_lower_limit);
+        cmd = clamp_position_at_lower_limit(
+          cmd, lower_limit_floor(hw_states_positions_[i], motor_msgs_[i].is_calibrated),
+          at_lower_limit);
         cmd = cmd * dir_up;
         // Add the offset in output units, convert to output radians via the
         // lead-screw factor (if meters), then scale to wire centidegree-LSB.
