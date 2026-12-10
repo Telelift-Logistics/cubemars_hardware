@@ -4,6 +4,7 @@
 #include <limits>
 
 #include <chrono>
+#include <cmath>
 
 #include <gtest/gtest.h>
 
@@ -13,6 +14,8 @@ using cubemars_hardware::calibration_return_target;
 using cubemars_hardware::command_hold_action;
 using cubemars_hardware::HoldAction;
 using cubemars_hardware::settled_at;
+using cubemars_hardware::sensor_rereference;
+using cubemars_hardware::next_seek_setpoint;
 
 TEST(CalibrationReturnTarget, UsesStoredPositionWithinRange)
 {
@@ -136,6 +139,38 @@ TEST(SettledAt, NanPositionNeverSettles)
 {
   Clock::time_point since{};
   EXPECT_FALSE(settled_at(kNaN, 0.0, 0.0, 0.0005, Clock::now(), since, milliseconds(0)));
+}
+
+// --- Lowering confirms the bottom with the sensor
+
+TEST(SensorRereference, EdgeReadsTheMarginAfterCorrection)
+{
+  // Sensor activated at 0.8 mm while 0 should lie 0.5 mm below it: shift 0.3 mm.
+  const double c = sensor_rereference(0.0008, 0.0005, 0.0035);
+  EXPECT_NEAR(c, 0.0003, 1e-12);
+  EXPECT_NEAR(0.0008 - c, 0.0005, 1e-12);
+  // Found while searching below 0.
+  EXPECT_NEAR(sensor_rereference(-0.001, 0.0005, 0.0035), -0.0015, 1e-12);
+}
+
+TEST(SensorRereference, LargeOrUnknownCorrectionIsRefused)
+{
+  EXPECT_TRUE(std::isnan(sensor_rereference(0.02, 0.0005, 0.0035)));
+  EXPECT_TRUE(std::isnan(sensor_rereference(kNaN, 0.0005, 0.0035)));
+}
+
+TEST(SeekSetpoint, StepsDownToTheDistanceThenStops)
+{
+  double sp = 0.0;
+  int steps = 0;
+  for (double next = next_seek_setpoint(sp, 0.0002, 0.003); !std::isnan(next);
+    next = next_seek_setpoint(sp, 0.0002, 0.003))
+  {
+    sp = next;
+    ++steps;
+  }
+  EXPECT_EQ(steps, 15);
+  EXPECT_NEAR(sp, -0.003, 1e-9);
 }
 
 int main(int argc, char ** argv)

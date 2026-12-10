@@ -189,6 +189,13 @@ namespace cubemars_hardware
         /// have at least this much travel below the sensor edge.
         double bottom_margin{0.0005};
 
+        /// Calibrated lowering: when the lift settles at 0 without the bottom
+        /// sensor, step down by lower_seek_step per step_period, at most
+        /// lower_seek_distance below 0, until the sensor activates.
+        /// lower_seek_distance 0 disables the search.
+        double lower_seek_step{0.0002};
+        double lower_seek_distance{0.003};
+
         /// Per-phase timeout. If a single phase does not progress within this
         /// duration the joint is marked FAILED.
         std::chrono::seconds phase_timeout{10};
@@ -243,6 +250,16 @@ namespace cubemars_hardware
         bool lowering{false};
         // Lowering a calibrated lift: drive to reported 0 rather than search.
         bool lower_to_zero{false};
+        // Calibrated lowering: the bottom sensor was active when it began, so no
+        // activation edge can be seen to re-reference the zero.
+        bool sensor_at_start{false};
+        // Calibrated lowering: the zero was re-referenced (once per lowering).
+        bool rereferenced{false};
+        // Calibrated lowering: searching below 0 for the sensor, at seek_setpoint
+        // (reported frame); seek_failed once the search gave up.
+        bool seeking{false};
+        bool seek_failed{false};
+        double seek_setpoint{0.0};
         // Search start (offset frame) of an uncalibrated lowering, to bound its travel.
         double lower_start{0.0};
         // After a calibration or lowering ends, ignore the controller's position
@@ -305,6 +322,27 @@ namespace cubemars_hardware
     inline double calibration_offset(double mid_raw, double dir_up, double margin)
     {
         return -mid_raw - dir_up * margin;
+    }
+
+    /// @brief Correction (reported units) that re-references the zero so the
+    /// bottom sensor's activation edge, seen at @p edge_pos, reads @p margin
+    /// (see CalibrationConfig::bottom_margin). NaN when @p edge_pos is unknown or
+    /// the correction exceeds @p max_correction (a sensor or encoder fault, not
+    /// drift: keep the calibration). Apply as enc_offs_ += dir_up * correction.
+    inline double sensor_rereference(double edge_pos, double margin, double max_correction)
+    {
+        if (!std::isfinite(edge_pos)) return std::numeric_limits<double>::quiet_NaN();
+        const double correction = edge_pos - margin;
+        return std::abs(correction) <= max_correction
+          ? correction : std::numeric_limits<double>::quiet_NaN();
+    }
+
+    /// @brief Next setpoint of the search below 0 for the bottom sensor:
+    /// @p setpoint lowered by @p step, or NaN once that would pass -@p distance.
+    inline double next_seek_setpoint(double setpoint, double step, double distance)
+    {
+        const double next = setpoint - step;
+        return next < -distance - 1e-12 ? std::numeric_limits<double>::quiet_NaN() : next;
     }
 
     /// @brief Once calibrated, cap a position command at the top limit @p top.

@@ -324,6 +324,10 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
                              static_cast<double>(cfg.settle.count())))));
     cfg.bottom_margin = std::max(0.0,
       get_joint_param_double(joint, "calibration_bottom_margin", cfg.bottom_margin));
+    cfg.lower_seek_step =
+      get_joint_param_double(joint, "lower_seek_step", cfg.lower_seek_step);
+    cfg.lower_seek_distance = std::max(0.0,
+      get_joint_param_double(joint, "lower_seek_distance", cfg.lower_seek_distance));
     cfg.stall_torque =
       get_joint_param_double(joint, "calibration_stall_torque", cfg.stall_torque);
 
@@ -355,6 +359,12 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
           "Joint %s: calibration_search_step (%f) is large relative to range (%f); "
           "consider reducing for safety",
           joint.name.c_str(), cfg.search_step, jl.range);
+      }
+      if (cfg.lower_seek_step <= 0.0) {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("CubeMarsSystemHardware"),
+          "Joint %s: lower_seek_step must be > 0", joint.name.c_str());
+        return hardware_interface::CallbackReturn::ERROR;
       }
       if (cfg.position_tolerance <= 0.0) {
         RCLCPP_ERROR(
@@ -788,6 +798,7 @@ void CubeMarsSystemHardware::enter_lowering(std::size_t i)
   auto & rt = calibration_rt_[i];
   rt.lowering = true;
   rt.lower_to_zero = motor_msgs_[i].is_calibrated;
+  rt.sensor_at_start = (i < 64) && (((limit_active_mask_.load() >> i) & 1ULL) != 0ULL);
   motor_msgs_[i].calibrate = true;
   set_phase(i, CalibrationPhase::LOWERING);
 
@@ -1031,19 +1042,80 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
 
     case CalibrationPhase::LOWERING: {
       if (rt.lower_to_zero) {
-        // Calibrated: drive to reported 0, stopping early at the limit sensor.
-        // The controller takes over from position 0 once LOWERED, so finish only
+        // Calibrated: drive to reported 0, which lies bottom_margin below the
+        // bottom sensor's edge, and confirm the bottom with the sensor. The
+        // controller takes over from position 0 once LOWERED, so finish only
         // after the lift has stopped there.
-        if (settled_at(hw_states_positions_[i], hw_states_velocities_[i], 0.0,
-                       cfg.position_tolerance, now, rt.settle_since, cfg.settle) ||
-            rt.limit_sensor_seen)
+        const bool sensor_used =
+          global_cfg_.use_limit_sensor && !cfg.gpio_bottom_sensor_ifc_name.empty();
+        const bool sensor_now =
+          (i < 64) && (((limit_active_mask_.load() >> i) & 1ULL) != 0ULL);
+
+        // The sensor activated during this lowering: its edge is bottom_margin
+        // above 0. Re-reference the zero there once, correcting drift.
+        if (sensor_used && !rt.sensor_at_start && !rt.rereferenced && rt.limit_sensor_seen) {
+          rt.rereferenced = true;
+          const double correction = sensor_rereference(
+            hw_states_positions_[i], cfg.bottom_margin,
+            cfg.lower_seek_distance + cfg.bottom_margin);
+          if (std::isnan(correction)) {
+            RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: bottom sensor activated at %.5f, too far from %.5f; "
+                        "zero not re-referenced", i, hw_states_positions_[i], cfg.bottom_margin);
+          } else {
+            enc_offs_[i] += dir_up * correction;
+            rt.seeking = false;
+            rt.settle_since = {};
+            RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: bottom sensor activated at %.5f (expected %.5f); zero "
+                        "re-referenced by %.5f (enc_off=%.5f)", i, hw_states_positions_[i],
+                        cfg.bottom_margin, correction, enc_offs_[i]);
+            // hw_states_positions_ is in the old frame until the next read().
+            return 0.0;
+          }
+        }
+
+        const double target = rt.seeking ? rt.seek_setpoint : 0.0;
+        if (settled_at(hw_states_positions_[i], hw_states_velocities_[i], target,
+                       cfg.position_tolerance, now, rt.settle_since, cfg.settle))
         {
-          motor_msgs_[i].calibrate = false;
-          set_phase(i, CalibrationPhase::LOWERED);
-          hold_controller_command(i, 0.0);
-          RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
-                      "Joint %zu: lowered to %.4f", i, hw_states_positions_[i]);
-          return std::numeric_limits<double>::quiet_NaN();
+          if (!sensor_used || sensor_now || rt.seek_failed || cfg.lower_seek_distance <= 0.0) {
+            motor_msgs_[i].calibrate = false;
+            set_phase(i, CalibrationPhase::LOWERED);
+            hold_controller_command(i, 0.0);
+            RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: lowered to %.5f (bottom sensor %s)", i,
+                        hw_states_positions_[i], sensor_now ? "active" : "inactive");
+            return std::numeric_limits<double>::quiet_NaN();
+          }
+          if (!rt.seeking) {
+            // Settled at 0 without the sensor: search below 0 for its edge.
+            rt.seeking = true;
+            rt.seek_setpoint = 0.0;
+            rt.sensor_at_start = false;
+            rt.limit_sensor_seen = false;
+            rt.phase_started = now;
+            RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: bottom sensor inactive at 0; searching up to %.5f below",
+                        i, cfg.lower_seek_distance);
+          }
+        }
+        if (rt.seeking && now - rt.last_step >= cfg.step_period) {
+          rt.last_step = now;
+          const double next = next_seek_setpoint(
+            rt.seek_setpoint, cfg.lower_seek_step, cfg.lower_seek_distance);
+          if (std::isnan(next)) {
+            // Not found: go back to 0 and finish there.
+            rt.seeking = false;
+            rt.seek_failed = true;
+            rt.settle_since = {};
+            RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
+                        "Joint %zu: bottom sensor not found within %.5f below 0; "
+                        "finishing at 0 without it", i, cfg.lower_seek_distance);
+          } else {
+            rt.seek_setpoint = next;
+            rt.settle_since = {};
+          }
         }
         if (now - rt.phase_started >= cfg.phase_timeout) {
           RCLCPP_ERROR(rclcpp::get_logger("CubeMarsSystemHardware"),
@@ -1051,7 +1123,9 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
           set_phase(i, CalibrationPhase::FAILED);
           return std::numeric_limits<double>::quiet_NaN();
         }
-        return 0.0;  // reported frame; the write path adds enc_offs_
+        // Reported frame: the write path only adds enc_offs_, so apply the
+        // mount direction here (see RETURN_TO_HOME).
+        return rt.seeking ? dir_up * rt.seek_setpoint : 0.0;
       }
 
       // Uncalibrated: step down until the bottom is detected, as in FIND_ROOT.
