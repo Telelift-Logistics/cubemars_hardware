@@ -179,6 +179,10 @@ namespace cubemars_hardware
         /// threshold. Set <= 0 to disable torque detection.
         double stall_torque{0.0};
 
+        /// How long the joint must stay within position_tolerance of its target,
+        /// and nearly still, before an arrival counts (see settled_at()).
+        std::chrono::milliseconds settle{100};
+
         /// Per-phase timeout. If a single phase does not progress within this
         /// duration the joint is marked FAILED.
         std::chrono::seconds phase_timeout{10};
@@ -222,6 +226,8 @@ namespace cubemars_hardware
         double commanded_setpoint{0.0}; // raw-frame setpoint being driven to
         std::chrono::steady_clock::time_point mode_wait_started{}; // epoch = not waiting for position mode
         std::uint16_t retry_count{0};   // out-of-range retries used this run
+        // Since when the joint has been settled at its target; epoch = not settled.
+        std::chrono::steady_clock::time_point settle_since{};
         // Where this run finishes (reported frame); NaN until SET_MID_ZERO picks it.
         double target_position{std::numeric_limits<double>::quiet_NaN()};
         // This run lowers the lift instead of calibrating it.
@@ -287,6 +293,25 @@ namespace cubemars_hardware
     {
         if (std::isfinite(stored) && stored >= 0.0 && stored <= top) return stored;
         return 0.0;
+    }
+
+    /// @brief Whether a joint has arrived at @p target and stopped: |@p pos -
+    /// @p target| < @p tol and |@p vel| <= @p tol per second, held continuously
+    /// for @p settle. @p since tracks when that began (epoch = not settled) and
+    /// is reset whenever the condition breaks. A NaN position never settles.
+    inline bool settled_at(
+        double pos, double vel, double target, double tol,
+        std::chrono::steady_clock::time_point now,
+        std::chrono::steady_clock::time_point & since, std::chrono::milliseconds settle)
+    {
+        const bool inside = std::isfinite(pos) && std::abs(pos - target) < tol &&
+                            std::isfinite(vel) && std::abs(vel) <= tol;
+        if (!inside) {
+            since = {};
+            return false;
+        }
+        if (since.time_since_epoch().count() == 0) since = now;
+        return now - since >= settle;
     }
 
     /// @brief What write() does with the controller's position command while a

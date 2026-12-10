@@ -319,6 +319,9 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
     cfg.position_tolerance =
       get_joint_param_double(joint, "calibration_position_tolerance",
                              cfg.position_tolerance);
+    cfg.settle = std::chrono::milliseconds(static_cast<long>(std::max(0.0,
+      get_joint_param_double(joint, "calibration_settle_ms",
+                             static_cast<double>(cfg.settle.count())))));
     cfg.stall_torque =
       get_joint_param_double(joint, "calibration_stall_torque", cfg.stall_torque);
 
@@ -738,6 +741,7 @@ void CubeMarsSystemHardware::set_phase(std::size_t i, CalibrationPhase p)
   calibration_rt_[i].phase_started = now;
   calibration_rt_[i].last_step = now;
   calibration_rt_[i].limit_sensor_seen = false;
+  calibration_rt_[i].settle_since = {};
 }
 
 void CubeMarsSystemHardware::issue_zero_command(std::size_t i)
@@ -940,7 +944,11 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       const double err = std::abs(rt.commanded_setpoint) - std::abs(hw_states_positions_[i]);
       RCLCPP_INFO_THROTTLE(rclcpp::get_logger("CubeMarsSystemHardware"), *node_->get_clock(), 500,
                   "Commanded pos: %f Cur pos: %f Err: %f", rt.commanded_setpoint, hw_states_positions_[i], err);
-      if (std::abs(err) < cfg.position_tolerance) {
+      // Zero only once the lift has stopped: the origin is set where it stands.
+      if (settled_at(std::abs(hw_states_positions_[i]), hw_states_velocities_[i],
+                     std::abs(rt.commanded_setpoint), cfg.position_tolerance,
+                     now, rt.settle_since, cfg.settle))
+      {
         set_phase(i, CalibrationPhase::SET_MID_ZERO);
         return std::numeric_limits<double>::quiet_NaN();
       }
@@ -990,7 +998,9 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       // hw_states_positions_[i] is in the reported (offset-applied) frame
       // at this point, as is the target staged in commanded_setpoint.
       const double err = hw_states_positions_[i] - rt.commanded_setpoint;
-      if (std::abs(err) < cfg.position_tolerance) {
+      if (settled_at(hw_states_positions_[i], hw_states_velocities_[i], rt.commanded_setpoint,
+                     cfg.position_tolerance, now, rt.settle_since, cfg.settle))
+      {
         motor_msgs_[i].is_calibrated = true;
         motor_msgs_[i].calibrate = false;
         set_phase(i, CalibrationPhase::DONE);
@@ -1014,8 +1024,12 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
     case CalibrationPhase::LOWERING: {
       if (rt.lower_to_zero) {
         // Calibrated: drive to reported 0, stopping early at the limit sensor.
-        // The controller takes over from position 0 once LOWERED.
-        if (std::abs(hw_states_positions_[i]) < cfg.position_tolerance || rt.limit_sensor_seen) {
+        // The controller takes over from position 0 once LOWERED, so finish only
+        // after the lift has stopped there.
+        if (settled_at(hw_states_positions_[i], hw_states_velocities_[i], 0.0,
+                       cfg.position_tolerance, now, rt.settle_since, cfg.settle) ||
+            rt.limit_sensor_seen)
+        {
           motor_msgs_[i].calibrate = false;
           set_phase(i, CalibrationPhase::LOWERED);
           hold_controller_command(i, 0.0);

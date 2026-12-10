@@ -3,6 +3,8 @@
 
 #include <limits>
 
+#include <chrono>
+
 #include <gtest/gtest.h>
 
 #include "cubemars_hardware/can_utilities.hpp"
@@ -10,6 +12,7 @@
 using cubemars_hardware::calibration_return_target;
 using cubemars_hardware::command_hold_action;
 using cubemars_hardware::HoldAction;
+using cubemars_hardware::settled_at;
 
 TEST(CalibrationReturnTarget, UsesStoredPositionWithinRange)
 {
@@ -91,6 +94,48 @@ TEST(CommandHold, UnknownTargetOnlyReleasesOnChange)
 {
   EXPECT_EQ(command_hold_action(0.4, 0.4, kNaN, kTol), HoldAction::KEEP);
   EXPECT_EQ(command_hold_action(0.1, 0.4, kNaN, kTol), HoldAction::RELEASE);
+}
+
+// --- Arrival only once the joint has stopped at its target
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+}  // namespace
+
+TEST(SettledAt, NeedsTheSettleTimeInsideTheTolerance)
+{
+  const auto t0 = Clock::now();
+  Clock::time_point since{};
+  EXPECT_FALSE(settled_at(0.0002, 0.0, 0.0, 0.0005, t0, since, milliseconds(100)));
+  EXPECT_FALSE(settled_at(0.0001, 0.0, 0.0, 0.0005, t0 + milliseconds(50), since, milliseconds(100)));
+  EXPECT_TRUE(settled_at(0.0001, 0.0, 0.0, 0.0005, t0 + milliseconds(100), since, milliseconds(100)));
+}
+
+TEST(SettledAt, StillMovingDoesNotCount)
+{
+  // Regression: within tolerance on the way down, still moving at 2 mm/s.
+  const auto t0 = Clock::now();
+  Clock::time_point since{};
+  EXPECT_FALSE(settled_at(0.0004, -0.002, 0.0, 0.0005, t0, since, milliseconds(0)));
+  EXPECT_EQ(since.time_since_epoch().count(), 0);
+}
+
+TEST(SettledAt, LeavingTheToleranceRestartsTheSettleTime)
+{
+  const auto t0 = Clock::now();
+  Clock::time_point since{};
+  settled_at(0.0, 0.0, 0.0, 0.0005, t0, since, milliseconds(100));
+  EXPECT_FALSE(settled_at(0.001, 0.0, 0.0, 0.0005, t0 + milliseconds(80), since, milliseconds(100)));
+  EXPECT_FALSE(settled_at(0.0, 0.0, 0.0, 0.0005, t0 + milliseconds(120), since, milliseconds(100)));
+  EXPECT_TRUE(settled_at(0.0, 0.0, 0.0, 0.0005, t0 + milliseconds(220), since, milliseconds(100)));
+}
+
+TEST(SettledAt, NanPositionNeverSettles)
+{
+  Clock::time_point since{};
+  EXPECT_FALSE(settled_at(kNaN, 0.0, 0.0, 0.0005, Clock::now(), since, milliseconds(0)));
 }
 
 int main(int argc, char ** argv)
