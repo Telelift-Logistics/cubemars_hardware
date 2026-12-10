@@ -8,7 +8,8 @@
 #include "cubemars_hardware/can_utilities.hpp"
 
 using cubemars_hardware::calibration_return_target;
-using cubemars_hardware::command_hold_released;
+using cubemars_hardware::command_hold_action;
+using cubemars_hardware::HoldAction;
 
 TEST(CalibrationReturnTarget, UsesStoredPositionWithinRange)
 {
@@ -51,38 +52,45 @@ constexpr double kTol = 0.005;
 TEST(CommandHold, StaleCommandKeepsTheHold)
 {
   // Lowered to 0 while the controller still holds the previous height 0.4.
-  EXPECT_FALSE(command_hold_released(0.4, 0.4, 0.0, kTol));
+  EXPECT_EQ(command_hold_action(0.4, 0.4, 0.0, kTol), HoldAction::KEEP);
 }
 
 TEST(CommandHold, NewCommandReleasesTheHold)
 {
-  EXPECT_TRUE(command_hold_released(0.3, 0.4, 0.0, kTol));
-  // Motion control re-seeding its target to where the lift is matches the target.
-  EXPECT_TRUE(command_hold_released(0.0, 0.4, 0.0, kTol));
+  EXPECT_EQ(command_hold_action(0.3, 0.4, 0.0, kTol), HoldAction::RELEASE);
 }
 
-TEST(CommandHold, CommandAtTheTargetReleasesTheHold)
+TEST(CommandHold, CommandAtTheTargetSnapsToIt)
 {
-  // The stale command already equals where the lift was left.
-  EXPECT_TRUE(command_hold_released(0.25, 0.25, 0.25, kTol));
-  EXPECT_TRUE(command_hold_released(0.252, 0.4, 0.25, kTol));
+  // Re-seeded exactly to the target, or the stale command already equals it.
+  EXPECT_EQ(command_hold_action(0.0, 0.4, 0.0, kTol), HoldAction::SNAP);
+  EXPECT_EQ(command_hold_action(0.25, 0.25, 0.25, kTol), HoldAction::SNAP);
+  EXPECT_EQ(command_hold_action(0.252, 0.4, 0.25, kTol), HoldAction::SNAP);
+}
+
+TEST(CommandHold, NearMissReseedDoesNotParkShortOfTheTarget)
+{
+  // Regression: lowering ended while the lift was still 0.4 mm above 0 and
+  // motion control re-seeded to that reading. The hold must keep 0, not 0.0004.
+  EXPECT_EQ(command_hold_action(0.0004, 0.3, 0.0, 0.0005), HoldAction::SNAP);
+  EXPECT_EQ(command_hold_action(0.0006, 0.3, 0.0, 0.0005), HoldAction::RELEASE);
 }
 
 TEST(CommandHold, NoCommandKeepsTheHold)
 {
-  EXPECT_FALSE(command_hold_released(kNaN, 0.4, 0.0, kTol));
-  EXPECT_FALSE(command_hold_released(kNaN, kNaN, 0.0, kTol));
+  EXPECT_EQ(command_hold_action(kNaN, 0.4, 0.0, kTol), HoldAction::KEEP);
+  EXPECT_EQ(command_hold_action(kNaN, kNaN, 0.0, kTol), HoldAction::KEEP);
 }
 
 TEST(CommandHold, FirstCommandAfterNoneReleasesTheHold)
 {
-  EXPECT_TRUE(command_hold_released(0.4, kNaN, 0.0, kTol));
+  EXPECT_EQ(command_hold_action(0.4, kNaN, 0.0, kTol), HoldAction::RELEASE);
 }
 
 TEST(CommandHold, UnknownTargetOnlyReleasesOnChange)
 {
-  EXPECT_FALSE(command_hold_released(0.4, 0.4, kNaN, kTol));
-  EXPECT_TRUE(command_hold_released(0.1, 0.4, kNaN, kTol));
+  EXPECT_EQ(command_hold_action(0.4, 0.4, kNaN, kTol), HoldAction::KEEP);
+  EXPECT_EQ(command_hold_action(0.1, 0.4, kNaN, kTol), HoldAction::RELEASE);
 }
 
 int main(int argc, char ** argv)

@@ -289,16 +289,30 @@ namespace cubemars_hardware
         return 0.0;
     }
 
-    /// @brief Whether a hold on the controller's position command ends: the
-    /// command changed from @p held_command (its value when the hold began, NaN
-    /// meaning none) or is within @p tolerance of @p hold_target (where the
-    /// lift was left). A NaN @p command is no command, which keeps the hold.
-    inline bool command_hold_released(
+    /// @brief What write() does with the controller's position command while a
+    /// hold is active (after a calibration or lowering).
+    enum struct HoldAction : std::uint8_t
+    {
+        KEEP,     // send nothing; the motor keeps the target it was given
+        SNAP,     // send the hold target instead of the command; the hold continues
+        RELEASE,  // end the hold and follow the command
+    };
+
+    /// @brief Decide the hold action for @p command. A command within
+    /// @p tolerance of @p hold_target (where the lift was left) is treated as
+    /// that target, so a near-miss re-seed (e.g. the position read while the
+    /// lift was still settling) cannot park the lift short of it. A NaN command
+    /// (none) or the unchanged @p held_command (its value when the hold began,
+    /// NaN meaning none) keeps the hold; any other command releases it.
+    inline HoldAction command_hold_action(
         double command, double held_command, double hold_target, double tolerance)
     {
-        if (std::isnan(command)) return false;
-        if (std::isfinite(hold_target) && std::abs(command - hold_target) < tolerance) return true;
-        return std::isnan(held_command) || command != held_command;
+        if (std::isnan(command)) return HoldAction::KEEP;
+        if (std::isfinite(hold_target) && std::abs(command - hold_target) < tolerance) {
+            return HoldAction::SNAP;
+        }
+        if (!std::isnan(held_command) && command == held_command) return HoldAction::KEEP;
+        return HoldAction::RELEASE;
     }
 
     /// @brief Return true if Function Block is in RUN state else FALSE

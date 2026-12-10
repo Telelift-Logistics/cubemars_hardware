@@ -1461,21 +1461,26 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
 
     // ---- Hold after a calibration or lowering ----
     // The position controller keeps re-sending its last command, e.g. the
-    // height before a lowering. Ignore it until it changes or matches where
-    // the lift was left; any other control mode ends the hold.
+    // height before a lowering. Ignore it until it changes; a command within
+    // tolerance of where the lift was left is replaced by that exact target
+    // (see command_hold_action). Any other control mode ends the hold.
+    double pos_command = hw_commands_positions_[i];
     if (calibration_rt_[i].hold) {
       auto & hold_rt = calibration_rt_[i];
       const bool position_mode =
         control_mode_[i] == POSITION_SPEED_LOOP || control_mode_[i] == POSITION_LOOP;
-      if (position_mode && !command_hold_released(
-          hw_commands_positions_[i], hold_rt.held_command, hold_rt.hold_target,
-          calibration_cfg_[i].position_tolerance))
-      {
-        continue;
+      const HoldAction action = position_mode
+        ? command_hold_action(hw_commands_positions_[i], hold_rt.held_command,
+                              hold_rt.hold_target, calibration_cfg_[i].position_tolerance)
+        : HoldAction::RELEASE;
+      if (action == HoldAction::KEEP) continue;
+      if (action == HoldAction::SNAP) {
+        pos_command = hold_rt.hold_target;
+      } else {
+        hold_rt.hold = false;
+        RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
+                    "Joint %zu: following the controller command again", i);
       }
-      hold_rt.hold = false;
-      RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
-                  "Joint %zu: following the controller command again", i);
     }
 
     // ---- Normal operation ----
@@ -1531,9 +1536,9 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
       }
 
       case POSITION_LOOP: {
-        if (std::isnan(hw_commands_positions_[i])) break;
+        if (std::isnan(pos_command)) break;
         const double capped = clamp_position_to_top(
-          hw_commands_positions_[i], hardware_limits_[i].top, motor_msgs_[i].is_calibrated);
+          pos_command, hardware_limits_[i].top, motor_msgs_[i].is_calibrated);
         double pos_cmd = clamp_position_at_lower_limit(
           capped, hw_states_positions_[i], at_lower_limit);
         // Add the offset in output units, convert to output radians via the
@@ -1558,9 +1563,9 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
       }
 
       case POSITION_SPEED_LOOP: {
-        if (std::isnan(hw_commands_positions_[i])) break;
+        if (std::isnan(pos_command)) break;
         const double dir_up = mount_dir_[i] ? +1.0 : -1.0;
-        double cmd = hw_commands_positions_[i];
+        double cmd = pos_command;
 
         // Operational clamp: post-calibration, valid range is [0, top].
         if (motor_msgs_[i].is_calibrated && hardware_limits_[i].top > 0.0) {
