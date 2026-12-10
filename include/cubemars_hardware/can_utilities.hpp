@@ -274,18 +274,45 @@ namespace cubemars_hardware
     // Lower-limit sensor decision helpers (pure, unit-testable)
     // ---------------------------------------------------------------------------
 
-    /// @brief Debounced activation of a lower-limit sensor. Updates @p count in
-    /// place and returns whether the limit is asserted. Activation requires
-    /// @p frames consecutive active readings; a single inactive reading clears
-    /// (immediate deactivation) and resets the count.
-    inline bool limit_debounce_update(int & count, int frames, bool active_reading)
+    /// @brief Debounce state of one lower-limit sensor.
+    struct LimitDebounce
+    {
+        int active{0};    // consecutive active readings
+        int inactive{0};  // consecutive inactive readings
+        bool asserted{false};
+    };
+
+    /// @brief Debounced lower-limit sensor. Updates @p d and returns whether
+    /// the limit is asserted: activation requires @p assert_frames consecutive
+    /// active readings, release @p release_frames consecutive inactive ones, so
+    /// a sensor sitting on its edge does not chatter. Holding the limit a few
+    /// frames longer is safe: it only blocks motion toward the limit.
+    inline bool limit_debounce_update(
+        LimitDebounce & d, int assert_frames, int release_frames, bool active_reading)
     {
         if (active_reading) {
-            if (count < frames) ++count;
-            return count >= frames;
+            d.inactive = 0;
+            if (d.active < assert_frames) ++d.active;
+            if (d.active >= assert_frames) d.asserted = true;
+        } else {
+            d.active = 0;
+            if (d.inactive < release_frames) ++d.inactive;
+            if (d.inactive >= release_frames) d.asserted = false;
         }
-        count = 0;
-        return false;
+        return d.asserted;
+    }
+
+    /// @brief Position floor while at the lower limit, latched where the limit
+    /// was first asserted so it does not follow the lift down. @p latched (NaN
+    /// = none) is updated in place; returns it.
+    inline double latch_limit_floor(double & latched, bool at_limit, double pos)
+    {
+        if (!at_limit) {
+            latched = std::numeric_limits<double>::quiet_NaN();
+        } else if (std::isnan(latched)) {
+            latched = pos;
+        }
+        return latched;
     }
 
     /// @brief While at the lower limit, forbid commanding a position below the

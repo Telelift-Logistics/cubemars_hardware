@@ -12,6 +12,8 @@
 #include "cubemars_hardware/can_utilities.hpp"
 
 using cubemars_hardware::limit_debounce_update;
+using cubemars_hardware::LimitDebounce;
+using cubemars_hardware::latch_limit_floor;
 using cubemars_hardware::clamp_position_at_lower_limit;
 using cubemars_hardware::clamp_downward_at_lower_limit;
 using cubemars_hardware::lower_limit_floor;
@@ -21,38 +23,50 @@ using cubemars_hardware::calibration_offset;
 
 TEST(LimitDebounce, AssertsOnlyAfterConsecutiveActiveFrames)
 {
-  int count = 0;
-  EXPECT_FALSE(limit_debounce_update(count, 2, true));   // 1st active: not yet
-  EXPECT_TRUE(limit_debounce_update(count, 2, true));    // 2nd active: asserted
-  EXPECT_TRUE(limit_debounce_update(count, 2, true));    // stays asserted
+  LimitDebounce d;
+  EXPECT_FALSE(limit_debounce_update(d, 2, 3, true));   // 1st active: not yet
+  EXPECT_TRUE(limit_debounce_update(d, 2, 3, true));    // 2nd active: asserted
+  EXPECT_TRUE(limit_debounce_update(d, 2, 3, true));    // stays asserted
 }
 
 TEST(LimitDebounce, TransientSpikeBelowThresholdIsIgnored)
 {
-  int count = 0;
-  EXPECT_FALSE(limit_debounce_update(count, 3, true));   // spike, 1 of 3
-  EXPECT_FALSE(limit_debounce_update(count, 3, true));   // spike, 2 of 3
-  EXPECT_FALSE(limit_debounce_update(count, 3, false));  // clears before threshold
-  EXPECT_EQ(count, 0);                                   // count reset
+  LimitDebounce d;
+  EXPECT_FALSE(limit_debounce_update(d, 3, 3, true));   // spike, 1 of 3
+  EXPECT_FALSE(limit_debounce_update(d, 3, 3, true));   // spike, 2 of 3
+  EXPECT_FALSE(limit_debounce_update(d, 3, 3, false));  // clears before threshold
+  EXPECT_EQ(d.active, 0);                               // count reset
 }
 
-TEST(LimitDebounce, ClearsImmediatelyAndResetsCount)
+TEST(LimitDebounce, ReleasesOnlyAfterConsecutiveInactiveFrames)
 {
-  int count = 0;
-  limit_debounce_update(count, 2, true);
-  ASSERT_TRUE(limit_debounce_update(count, 2, true));    // asserted
-  EXPECT_FALSE(limit_debounce_update(count, 2, false));  // single inactive clears
-  EXPECT_EQ(count, 0);
-  EXPECT_FALSE(limit_debounce_update(count, 2, true));   // must re-debounce from 0
+  LimitDebounce d;
+  limit_debounce_update(d, 2, 3, true);
+  ASSERT_TRUE(limit_debounce_update(d, 2, 3, true));    // asserted
+  EXPECT_TRUE(limit_debounce_update(d, 2, 3, false));   // edge chatter: held
+  EXPECT_TRUE(limit_debounce_update(d, 2, 3, true));    // active again: count reset
+  EXPECT_TRUE(limit_debounce_update(d, 2, 3, false));
+  EXPECT_TRUE(limit_debounce_update(d, 2, 3, false));
+  EXPECT_FALSE(limit_debounce_update(d, 2, 3, false));  // 3rd inactive: released
+  EXPECT_FALSE(limit_debounce_update(d, 2, 3, true));   // must re-debounce
 }
 
 TEST(LimitDebounce, FramesOneDisablesDebounce)
 {
-  int count = 0;
-  EXPECT_TRUE(limit_debounce_update(count, 1, true));    // asserts on first active
+  LimitDebounce d;
+  EXPECT_TRUE(limit_debounce_update(d, 1, 1, true));    // asserts on first active
+  EXPECT_FALSE(limit_debounce_update(d, 1, 1, false));  // releases on first inactive
 }
 
-// --- Protective downward stop, position (spec: "Protective downward stop...")
+TEST(LimitFloor, LatchedWhereTheLimitAsserted)
+{
+  double latched = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_TRUE(std::isnan(latch_limit_floor(latched, false, 0.010)));
+  EXPECT_DOUBLE_EQ(latch_limit_floor(latched, true, 0.004), 0.004);  // asserts here
+  EXPECT_DOUBLE_EQ(latch_limit_floor(latched, true, 0.003), 0.004);  // lift decelerating
+  EXPECT_TRUE(std::isnan(latch_limit_floor(latched, false, 0.003)));  // released
+  EXPECT_DOUBLE_EQ(latch_limit_floor(latched, true, 0.002), 0.002);  // re-latched
+}
 
 TEST(LimitPositionClamp, BlocksCommandBelowCurrentWhenAtLimit)
 {

@@ -164,6 +164,8 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
       (get_hw_param_int(info_, "auto_recalibrate_on_power_restore", 0) == 1);
     global_cfg_.limit_debounce_frames =
       std::max(1, get_hw_param_int(info_, "limit_debounce_frames", 2));
+    global_cfg_.limit_release_frames =
+      std::max(1, get_hw_param_int(info_, "limit_release_frames", 3));
   }
 
   // -------------------- resize per-joint vectors --------------------
@@ -197,7 +199,8 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
   calibration_rt_.assign(n, CalibrationRuntime{});
   last_telemetry_.assign(n, std::chrono::steady_clock::time_point{});
   good_frames_since_offline_.assign(n, 0);
-  limit_active_count_.assign(n, 0);
+  limit_debounce_.assign(n, LimitDebounce{});
+  limit_floor_.assign(n, std::numeric_limits<double>::quiet_NaN());
 
   // -------------------- per-joint parameters --------------------
   for (const hardware_interface::ComponentInfo & joint : info_.joints) {
@@ -1440,6 +1443,8 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
       is_calibration_running_.load() && motor_msgs_[i].calibrate;
 
     if (joint_calibrating) {
+      // The routine may move or re-reference the joint: re-latch afterwards.
+      limit_floor_[i] = std::numeric_limits<double>::quiet_NaN();
       // A phase already marked FAILED (e.g. by read()'s fault handler) aborts
       // immediately, independent of control mode.
       if (calibration_rt_[i].phase == CalibrationPhase::FAILED) {
@@ -1584,9 +1589,14 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
     // inhibit commands that would drive the joint further toward the limit
     // (downward), evaluated in the controller/reported command frame — a
     // decreasing position, negative velocity, or negative effort. Motion away
-    // from the limit passes unchanged. Non-latching: clears with the sensor.
+    // from the limit passes unchanged. Clears when the debounced sensor releases.
     const bool at_lower_limit =
       (i < 64) && (((limit_active_mask_.load() >> i) & 1ULL) != 0ULL);
+    // Position floor latched where the limit asserted (not the live position,
+    // which would follow the lift down while it decelerates).
+    const double limit_floor = lower_limit_floor(
+      latch_limit_floor(limit_floor_[i], at_lower_limit, hw_states_positions_[i]),
+      motor_msgs_[i].is_calibrated);
 
     switch (control_mode_[i])
     {
@@ -1636,8 +1646,7 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
         const double capped = clamp_position_to_top(
           pos_command, hardware_limits_[i].top, motor_msgs_[i].is_calibrated);
         double pos_cmd = clamp_position_at_lower_limit(
-          capped, lower_limit_floor(hw_states_positions_[i], motor_msgs_[i].is_calibrated),
-          at_lower_limit);
+          capped, limit_floor, at_lower_limit);
         // Add the offset in output units, convert to output radians via the
         // lead-screw factor (if meters), then scale to wire centidegree-LSB.
         const double dir_up = mount_dir_[i] ? +1.0 : -1.0;
@@ -1671,8 +1680,7 @@ hardware_interface::return_type CubeMarsSystemHardware::write(
         }
         // At the lower limit, do not command below the current position.
         cmd = clamp_position_at_lower_limit(
-          cmd, lower_limit_floor(hw_states_positions_[i], motor_msgs_[i].is_calibrated),
-          at_lower_limit);
+          cmd, limit_floor, at_lower_limit);
         cmd = cmd * dir_up;
         // Add the offset in output units, convert to output radians via the
         // lead-screw factor (if meters), then scale to wire centidegree-LSB.
@@ -1885,7 +1893,7 @@ void CubeMarsSystemHardware::process_gpio_message(const ControlMessage & msg)
     const std::string & grp_name = msg.interface_groups[g];
     const auto & ifc_values = msg.interface_values[g];
     
-    // Limit Sensor Handling (debounced activation, immediate deactivation)
+    // Limit Sensor Handling (debounced activation and release)
     for (std::size_t i = 0; i < info_.joints.size(); ++i) {
       const auto & cfg = calibration_cfg_[i];
       if (cfg.gpio_sensor_group_name.empty() || cfg.gpio_top_sensor_ifc_name.empty() ||
@@ -1898,13 +1906,13 @@ void CubeMarsSystemHardware::process_gpio_message(const ControlMessage & msg)
           gpio_top_sensor_seen_.store(check_fb_enabled(static_cast<uint8_t>(ifc_values.values[t])));
         }
         if (ifc_values.interface_names[t] == cfg.gpio_bottom_sensor_ifc_name) {
-          // Assert the limit only after
-          // limit_debounce_frames consecutive active readings (filters bounce);
-          // clear immediately on the first inactive reading so motion away from
-          // the limit is never held back.
+          // Assert the limit after limit_debounce_frames consecutive active
+          // readings and release it after limit_release_frames inactive ones
+          // (filters bounce and edge chatter both ways).
           const std::uint64_t bit = (i < 64) ? (1ULL << i) : 0ULL;
           const bool asserted = limit_debounce_update(
-            limit_active_count_[i], global_cfg_.limit_debounce_frames,
+            limit_debounce_[i], global_cfg_.limit_debounce_frames,
+            global_cfg_.limit_release_frames,
             check_fb_enabled(static_cast<uint8_t>(ifc_values.values[t])));
           if (asserted) {
             limit_active_mask_.fetch_or(bit);
