@@ -47,6 +47,8 @@ An example `ros2_control` URDF config with this hardware interface can be found 
 
 `hardware` tag:
 - `can_interface`: name of the Linux CAN interface, e. g. `can0`
+- `direction_velocity_threshold`: OPTIONAL. Speed above which a joint counts as moving up or down, in the joint's velocity unit ($\text{m}/\text{s}$ with `use_meters`, otherwise $\text{rad}/\text{s}$). Default 5e-5. (see explanation below)
+- `direction_debounce_frames`: OPTIONAL. Consecutive readings of a new direction needed before the reported direction changes. Default 5; 1 disables the debounce. (see explanation below)
 
 `joint` tag:
 - `can_id`: CAN ID of the actuator
@@ -78,3 +80,6 @@ Note that these limits have no effect if only one is set or if you don't use the
 Once calibrated, position commands are capped at the top limit: the smaller of `max_range` and `max_position` (`max_range` when `max_position` is not positive). Calibration itself (finding the bottom and the midpoint) still uses the full `max_range`.
 
 The lift position is saved in the DB (`db_get_lift_state_service` / `db_set_lift_state_service`) whenever the calibrated lift moves. A midpoint calibration finishes at the saved position if it lies within [0, top limit], otherwise at the bottom. The saved position is loaded at start and reloaded each time a calibration starts, so a value changed in the DB (for example to 0 to recover a lift that faulted at the top) is used by the next calibration without a restart. Nothing is saved while calibrating; the first move after calibration replaces the saved value.
+
+### Motion Direction
+Each joint's `MotorCommand` on the status topic (`status_topic`) carries `motion_direction`: `DIRECTION_UP` or `DIRECTION_DOWN` while the joint moves faster than `direction_velocity_threshold`, `DIRECTION_STOPPED` otherwise. Up is the direction in which the reported position rises. The direction comes from the measured velocity, so every motion counts, including calibration and lowering. It only changes after `direction_debounce_frames` consecutive readings of the new direction, and it is reset to `DIRECTION_STOPPED` when the lift goes offline.

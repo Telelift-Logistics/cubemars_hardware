@@ -78,6 +78,10 @@ if(BUILD_TESTING)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
   target_compile_features(test_lift_action PUBLIC cxx_std_17)
   ament_target_dependencies(test_lift_action univan_control_msgs)
+  ament_add_gtest(test_motion_direction test/test_motion_direction.cpp)
+  target_include_directories(test_motion_direction PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  target_compile_features(test_motion_direction PUBLIC cxx_std_17)
 endif()
 
 ## EXPORTS

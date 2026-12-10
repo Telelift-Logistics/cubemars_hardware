@@ -377,6 +377,14 @@ private:
     /// Consecutive inactive lower-limit-sensor readings required before the
     /// limit is released. 1 releases immediately.
     int limit_release_frames{3};
+
+    /// Speed above which a joint counts as moving up or down in
+    /// MotorCommand::motion_direction, in the joint's velocity unit (m/s with
+    /// use_meters, rad/s otherwise).
+    double direction_velocity_threshold{5e-5};
+    /// Consecutive readings of a new direction required before
+    /// MotorCommand::motion_direction changes (debounce). 1 disables debounce.
+    int direction_debounce_frames{5};
   } global_cfg_;
 
   // ---- lift power state tracking ----
@@ -398,6 +406,10 @@ private:
   /// @brief Per-joint position floor latched when the lower limit asserted, NaN
   /// when not at the limit. RT thread only (write()).
   std::vector<double> limit_floor_;
+
+  // ---- motion direction (RT thread only) ----
+  /// @brief Per-joint debounce state of MotorCommand::motion_direction.
+  std::vector<MotionDirectionFilter> direction_filters_;
 
   /// @brief Evaluate GPIO + telemetry timestamps and update lift_power_state_.
   /// Called from read() each cycle.
