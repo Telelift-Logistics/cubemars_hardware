@@ -27,6 +27,15 @@ int get_hw_param_int(
   try { return std::stoi(it->second); } catch (...) { return def; }
 }
 
+/// @brief Pull a hardware parameter by name as double, with a default.
+double get_hw_param_double(
+  const hardware_interface::HardwareInfo & info, const std::string & key, double def)
+{
+  auto it = info.hardware_parameters.find(key);
+  if (it == info.hardware_parameters.end()) return def;
+  try { return std::stod(it->second); } catch (...) { return def; }
+}
+
 /// @brief Pull a hardware parameter by name as string, with a default.
 std::string get_hw_param_str(
   const hardware_interface::HardwareInfo & info, const std::string & key,
@@ -166,6 +175,10 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
       std::max(1, get_hw_param_int(info_, "limit_debounce_frames", 2));
     global_cfg_.limit_release_frames =
       std::max(1, get_hw_param_int(info_, "limit_release_frames", 3));
+    global_cfg_.direction_velocity_threshold = std::abs(get_hw_param_double(
+      info_, "direction_velocity_threshold", global_cfg_.direction_velocity_threshold));
+    global_cfg_.direction_debounce_frames = std::max(
+      1, get_hw_param_int(info_, "direction_debounce_frames", global_cfg_.direction_debounce_frames));
   }
 
   // -------------------- resize per-joint vectors --------------------
@@ -201,6 +214,8 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
   good_frames_since_offline_.assign(n, 0);
   limit_debounce_.assign(n, LimitDebounce{});
   limit_floor_.assign(n, std::numeric_limits<double>::quiet_NaN());
+  limit_active_count_.assign(n, 0);
+  direction_filters_.assign(n, MotionDirectionFilter{});
 
   // -------------------- per-joint parameters --------------------
   for (const hardware_interface::ComponentInfo & joint : info_.joints) {
@@ -1312,6 +1327,20 @@ hardware_interface::return_type CubeMarsSystemHardware::read(
 
       motor_msgs_[i].at_lower_limit = 
         (i < 64) && (((limit_active_mask_.load() >> i) & 1ULL) != 0ULL);
+
+      // Motion direction: the velocity is in the raw motor frame, so dir_up
+      // turns it into the reported frame, where a rising position is up.
+      const MotionDirection direction = motion_direction_update(
+        direction_filters_[i], global_cfg_.direction_debounce_frames,
+        direction_from_speed(hw_states_velocities_[i] * dir_up,
+                             global_cfg_.direction_velocity_threshold));
+      const auto raw_direction = static_cast<motion_direction::RawType>(direction);
+      if (raw_direction != motor_msgs_[i].motion_direction) {
+        RCLCPP_DEBUG(rclcpp::get_logger("CubeMarsSystemHardware"),
+                     "Joint %zu: motion direction %s", i,
+                     motion_direction::to_string(direction).c_str());
+      }
+      motor_msgs_[i].motion_direction = raw_direction;
       motor_msg_grp_.commands.push_back(motor_msgs_[i]);
     }
   }
@@ -1970,6 +1999,8 @@ void CubeMarsSystemHardware::enter_offline_state()
     // Drop any in-progress calibration runtime.
     calibration_rt_[i] = CalibrationRuntime{};
     good_frames_since_offline_[i] = 0;
+    direction_filters_[i] = MotionDirectionFilter{};
+    motor_msgs_[i].motion_direction = MotorCommandMsg::DIRECTION_STOPPED;
     // NaN out the reported state so downstream sees the unknown.
     hw_states_positions_[i]    = std::numeric_limits<double>::quiet_NaN();
     hw_states_velocities_[i]   = std::numeric_limits<double>::quiet_NaN();

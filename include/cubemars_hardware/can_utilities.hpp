@@ -9,6 +9,8 @@
 #include <limits>
 #include <string>
 
+#include "univan_control_msgs/utils/msg/motor_command.hpp"
+
 namespace cubemars_hardware
 {
     // ---------------------------------------------------------------------------
@@ -461,6 +463,60 @@ namespace cubemars_hardware
     inline bool check_fb_enabled(std::uint8_t state)
     {
         return (state == static_cast<std::uint8_t>(FunctionBlockState::RUN));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Motion direction helpers (pure, unit-testable)
+    // ---------------------------------------------------------------------------
+
+    /// @brief Generated helpers of MotorCommand::motion_direction.
+    namespace motion_direction = univan::control::msgs::msg::motor_command::motion_direction;
+
+    /// @brief Direction a joint moves in, as MotorCommand::motion_direction.
+    using MotionDirection = motion_direction::Enum;
+
+    /// @brief Direction of a single velocity reading. @p up_speed is the joint
+    /// velocity in the reported frame (positive moves up). Faster than
+    /// @p threshold up is UP, faster than @p threshold down is DOWN; anything
+    /// else, NaN included, is STOPPED.
+    inline MotionDirection direction_from_speed(double up_speed, double threshold)
+    {
+        if (up_speed > threshold) return MotionDirection::DIRECTION_UP;
+        if (up_speed < -threshold) return MotionDirection::DIRECTION_DOWN;
+        return MotionDirection::DIRECTION_STOPPED;
+    }
+
+    /// @brief Debounce state of the reported motion direction of one joint.
+    struct MotionDirectionFilter
+    {
+        /// Direction currently reported.
+        MotionDirection reported{MotionDirection::DIRECTION_STOPPED};
+        /// Direction the readings have switched to, not reported yet.
+        MotionDirection candidate{MotionDirection::DIRECTION_STOPPED};
+        /// Consecutive readings of @c candidate.
+        int count{0};
+    };
+
+    /// @brief Debounced motion direction. The reported direction changes only
+    /// after @p frames consecutive readings of the same new direction, so a
+    /// single noisy velocity reading neither starts nor ends a motion. Updates
+    /// @p filter in place and returns the reported direction.
+    inline MotionDirection motion_direction_update(
+        MotionDirectionFilter & filter, int frames, MotionDirection reading)
+    {
+        if (reading == filter.reported) {
+            filter.count = 0;
+            return filter.reported;
+        }
+        if (reading != filter.candidate) {
+            filter.candidate = reading;
+            filter.count = 0;
+        }
+        if (++filter.count >= frames) {
+            filter.reported = reading;
+            filter.count = 0;
+        }
+        return filter.reported;
     }
 }
 
