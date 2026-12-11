@@ -18,13 +18,6 @@ namespace cubemars_hardware
 namespace {
 // Local helpers --------------------------------------------------------------
 
-// MotorCommand::motion_direction is published as the MotionDirection value.
-using MotorCommand = univan_control_msgs::msg::MotorCommand;
-static_assert(static_cast<std::uint8_t>(MotionDirection::STOPPED) ==
-              MotorCommand::DIRECTION_STOPPED);
-static_assert(static_cast<std::uint8_t>(MotionDirection::UP) == MotorCommand::DIRECTION_UP);
-static_assert(static_cast<std::uint8_t>(MotionDirection::DOWN) == MotorCommand::DIRECTION_DOWN);
-
 /// @brief Pull a hardware parameter by name as int, with a default.
 int get_hw_param_int(
   const hardware_interface::HardwareInfo & info, const std::string & key, int def)
@@ -1341,11 +1334,13 @@ hardware_interface::return_type CubeMarsSystemHardware::read(
         direction_filters_[i], global_cfg_.direction_debounce_frames,
         direction_from_speed(hw_states_velocities_[i] * dir_up,
                              global_cfg_.direction_velocity_threshold));
-      if (static_cast<std::uint8_t>(direction) != motor_msgs_[i].motion_direction) {
+      const auto raw_direction = static_cast<motion_direction::RawType>(direction);
+      if (raw_direction != motor_msgs_[i].motion_direction) {
         RCLCPP_DEBUG(rclcpp::get_logger("CubeMarsSystemHardware"),
-                     "Joint %zu: motion direction %s", i, to_string(direction));
+                     "Joint %zu: motion direction %s", i,
+                     motion_direction::to_string(direction).c_str());
       }
-      motor_msgs_[i].motion_direction = static_cast<std::uint8_t>(direction);
+      motor_msgs_[i].motion_direction = raw_direction;
       motor_msg_grp_.commands.push_back(motor_msgs_[i]);
     }
   }

@@ -9,6 +9,8 @@
 #include <limits>
 #include <string>
 
+#include "univan_control_msgs/utils/msg/motor_command.hpp"
+
 namespace cubemars_hardware
 {
     // ---------------------------------------------------------------------------
@@ -467,14 +469,11 @@ namespace cubemars_hardware
     // Motion direction helpers (pure, unit-testable)
     // ---------------------------------------------------------------------------
 
-    /// @brief Direction a joint moves in. Values match MotorCommand's
-    /// DIRECTION_* constants.
-    enum class MotionDirection : std::uint8_t
-    {
-        STOPPED = 0,
-        UP      = 1,
-        DOWN    = 2,
-    };
+    /// @brief Generated helpers of MotorCommand::motion_direction.
+    namespace motion_direction = univan::control::msgs::msg::motor_command::motion_direction;
+
+    /// @brief Direction a joint moves in, as MotorCommand::motion_direction.
+    using MotionDirection = motion_direction::Enum;
 
     /// @brief Direction of a single velocity reading. @p up_speed is the joint
     /// velocity in the reported frame (positive moves up). Faster than
@@ -482,18 +481,18 @@ namespace cubemars_hardware
     /// else, NaN included, is STOPPED.
     inline MotionDirection direction_from_speed(double up_speed, double threshold)
     {
-        if (up_speed > threshold) return MotionDirection::UP;
-        if (up_speed < -threshold) return MotionDirection::DOWN;
-        return MotionDirection::STOPPED;
+        if (up_speed > threshold) return MotionDirection::DIRECTION_UP;
+        if (up_speed < -threshold) return MotionDirection::DIRECTION_DOWN;
+        return MotionDirection::DIRECTION_STOPPED;
     }
 
     /// @brief Debounce state of the reported motion direction of one joint.
     struct MotionDirectionFilter
     {
         /// Direction currently reported.
-        MotionDirection reported{MotionDirection::STOPPED};
+        MotionDirection reported{MotionDirection::DIRECTION_STOPPED};
         /// Direction the readings have switched to, not reported yet.
-        MotionDirection candidate{MotionDirection::STOPPED};
+        MotionDirection candidate{MotionDirection::DIRECTION_STOPPED};
         /// Consecutive readings of @c candidate.
         int count{0};
     };
@@ -518,17 +517,6 @@ namespace cubemars_hardware
             filter.count = 0;
         }
         return filter.reported;
-    }
-
-    /// @brief Name of a motion direction, for logging.
-    inline const char * to_string(MotionDirection d)
-    {
-        switch (d) {
-            case MotionDirection::STOPPED: return "STOPPED";
-            case MotionDirection::UP:      return "UP";
-            case MotionDirection::DOWN:    return "DOWN";
-        }
-        return "UNKNOWN";
     }
 }
 
