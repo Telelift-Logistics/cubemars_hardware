@@ -423,11 +423,15 @@ namespace cubemars_hardware
     /// lift was still settling) cannot park the lift short of it. A NaN command
     /// (none) or the unchanged @p held_command (its value when the hold began,
     /// NaN meaning none) keeps the hold; any other command releases it.
+    /// A SNAP clears @p held_command: the controller has moved on from its stale
+    /// command, so a later command equal to it (e.g. 0 after a calibration that
+    /// began from 0) is a real request and must release the hold.
     inline HoldAction command_hold_action(
-        double command, double held_command, double hold_target, double tolerance)
+        double command, double & held_command, double hold_target, double tolerance)
     {
         if (std::isnan(command)) return HoldAction::KEEP;
         if (std::isfinite(hold_target) && std::abs(command - hold_target) < tolerance) {
+            held_command = std::numeric_limits<double>::quiet_NaN();
             return HoldAction::SNAP;
         }
         if (!std::isnan(held_command) && command == held_command) return HoldAction::KEEP;
