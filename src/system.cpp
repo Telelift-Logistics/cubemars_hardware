@@ -888,6 +888,11 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       }
 
       if (bottom_found) {
+        // Where the sensor activated (raw frame, enc_offs_ == 0). The origin is
+        // set after the lift has coasted below it, see SET_BOTTOM_ZERO.
+        rt.edge_raw = (gpio_active && rt.limit_sensor_seen && std::isfinite(hw_states_positions_[i]))
+          ? hw_states_positions_[i] * dir_up
+          : std::numeric_limits<double>::quiet_NaN();
         // Stop motion immediately and transition.
         can_.write_message(can_ids_[i] | CURRENT_LOOP << 8, ZEROCMD, 4);
         set_phase(i, CalibrationPhase::SET_BOTTOM_ZERO);
@@ -912,16 +917,25 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       // of step_calibration; only after settle elapses do we reach here
       // again and do the actual phase-exit work.
       if (rt.zero_issued < rt.phase_started) {
+        rt.origin_raw = std::isnan(hw_states_positions_[i])
+          ? std::numeric_limits<double>::quiet_NaN()
+          : hw_states_positions_[i] * dir_up;
         issue_zero_command(i);
         return std::numeric_limits<double>::quiet_NaN();
       }
+      // Reference the zero to the sensor edge rather than to where the lift
+      // came to rest after it.
+      rt.edge_above = sensor_edge_above_origin(
+        rt.edge_raw, rt.origin_raw, dir_up, cfg.lower_seek_distance);
+      RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
+                  "Joint %zu: bottom sensor edge %.5f above the bottom origin", i, rt.edge_above);
       // Settle elapsed — encoder now reads ~0 at the bottom.
       if (!zero_at_midpoint_[i]) {
         // Bottom-only strategy: the bottom is the operational zero, bottom_margin
         // below the origin (reported == raw up to that margin). The controller
         // takes the lift the last bit down to 0. Trades int16 headroom (raw
         // spans [0, range] instead of +/- half_range) for a shorter, safer run.
-        enc_offs_[i] = calibration_offset(0.0, dir_up, cfg.bottom_margin);
+        enc_offs_[i] = calibration_offset(0.0, dir_up, cfg.bottom_margin - rt.edge_above);
         rt.target_position = 0.0;
         motor_msgs_[i].is_calibrated = true;
         motor_msgs_[i].calibrate = false;
@@ -994,7 +1008,7 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       // Compute the offset from the measured midpoint rather than the nominal
       // half_range: FIND_MIDSECTION stops anywhere within position_tolerance.
       // Reported 0 then lies bottom_margin below the bottom origin.
-      enc_offs_[i] = calibration_offset(rt.mid_raw, dir_up, cfg.bottom_margin);
+      enc_offs_[i] = calibration_offset(rt.mid_raw, dir_up, cfg.bottom_margin - rt.edge_above);
       RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
                   "Joint %zu: midpoint zeroed at %.5f (nominal %.5f), enc_off=%.5f",
                   i, rt.mid_raw, dir_up * half_range, enc_offs_[i]);

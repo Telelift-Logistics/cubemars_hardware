@@ -18,6 +18,7 @@ using cubemars_hardware::clamp_position_at_lower_limit;
 using cubemars_hardware::clamp_downward_at_lower_limit;
 using cubemars_hardware::lower_limit_floor;
 using cubemars_hardware::calibration_offset;
+using cubemars_hardware::sensor_edge_above_origin;
 
 // --- Debounced tracking (spec: "Debounced live lower-limit sensor state tracking")
 
@@ -134,6 +135,7 @@ namespace
 {
 // reported = (raw - offset) * dir_up
 double reported(double raw, double offset, double dir_up) {return (raw - offset) * dir_up;}
+constexpr double kNaNEdge = std::numeric_limits<double>::quiet_NaN();
 }  // namespace
 
 TEST(CalibrationOffset, MeasuredMidpointPutsZeroMarginBelowTheSensorEdge)
@@ -147,6 +149,30 @@ TEST(CalibrationOffset, MeasuredMidpointPutsZeroMarginBelowTheSensorEdge)
     // The midpoint itself reads its true height above 0.
     EXPECT_NEAR(reported(0.0, off, dir_up), 0.0396 + 0.0005, 1e-12);
   }
+}
+
+TEST(SensorEdge, ZeroLiesTheMarginBelowTheEdgeNotTheRestPosition)
+{
+  // Regression (Series-BLAQ, 2026-12-11): the lift coasted 0.3 mm past the
+  // sensor edge before the origin was set, so the sensor activated at 0.8 mm
+  // instead of 0.5 mm. Referenced to the edge, the edge reads the margin.
+  for (const double dir_up : {1.0, -1.0}) {
+    const double origin_raw = dir_up * -0.0100;
+    const double edge_raw = dir_up * -0.0097;  // 0.3 mm above the origin
+    const double e = sensor_edge_above_origin(edge_raw, origin_raw, dir_up, 0.003);
+    EXPECT_NEAR(e, 0.0003, 1e-12);
+    const double mid_raw = dir_up * 0.0396;
+    const double off = calibration_offset(mid_raw, dir_up, 0.0005 - e);
+    // The edge sits 0.3 mm above the bottom origin (raw -mid_raw after re-zeroing).
+    EXPECT_NEAR(reported(-mid_raw + dir_up * e, off, dir_up), 0.0005, 1e-12);
+  }
+}
+
+TEST(SensorEdge, UnknownOrImplausibleEdgeIsBounded)
+{
+  EXPECT_DOUBLE_EQ(sensor_edge_above_origin(kNaNEdge, 0.0, 1.0, 0.003), 0.0);
+  EXPECT_DOUBLE_EQ(sensor_edge_above_origin(-0.001, 0.0, 1.0, 0.003), 0.0);  // below the origin
+  EXPECT_DOUBLE_EQ(sensor_edge_above_origin(0.02, 0.0, 1.0, 0.003), 0.003);  // capped
 }
 
 TEST(CalibrationOffset, BottomOnlyStrategy)

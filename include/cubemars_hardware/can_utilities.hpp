@@ -241,6 +241,13 @@ namespace cubemars_hardware
         std::uint16_t retry_count{0};   // out-of-range retries used this run
         // Since when the joint has been settled at its target; epoch = not settled.
         std::chrono::steady_clock::time_point settle_since{};
+        // Raw positions (enc_offs_ == 0) where FIND_ROOT detected the limit sensor
+        // and where SET_BOTTOM_ZERO set the origin; NaN when unknown. The lift
+        // coasts between the two, so the sensor edge lies edge_above above the
+        // origin (reported units, up positive; 0 when unknown).
+        double edge_raw{std::numeric_limits<double>::quiet_NaN()};
+        double origin_raw{std::numeric_limits<double>::quiet_NaN()};
+        double edge_above{0.0};
         // Raw position of the midpoint origin in the bottom-origin frame, measured
         // when SET_MID_ZERO zeroes there; NaN until then.
         double mid_raw{std::numeric_limits<double>::quiet_NaN()};
@@ -338,6 +345,18 @@ namespace cubemars_hardware
     inline double lower_limit_floor(double pos, bool calibrated)
     {
         return calibrated ? std::min(pos, 0.0) : pos;
+    }
+
+    /// @brief Height of the limit sensor's activation edge above the bottom
+    /// origin (reported units, up positive), from raw positions taken before the
+    /// origin was set: @p edge_raw where the sensor was detected, @p origin_raw
+    /// where the origin was set. 0 when either is unknown; clamped to [0, @p max]
+    /// so a bad reading cannot move the zero far.
+    inline double sensor_edge_above_origin(
+        double edge_raw, double origin_raw, double dir_up, double max)
+    {
+        if (!std::isfinite(edge_raw) || !std::isfinite(origin_raw)) return 0.0;
+        return std::clamp((edge_raw - origin_raw) * dir_up, 0.0, std::max(0.0, max));
     }
 
     /// @brief Encoder offset after calibration (raw output units). The bottom
