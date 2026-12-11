@@ -53,50 +53,68 @@ namespace
 {
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr double kTol = 0.005;
+
+// command_hold_action with a held command that does not outlive the call.
+HoldAction act(double command, double held, double target, double tol)
+{
+  return command_hold_action(command, held, target, tol);
+}
 }  // namespace
 
 TEST(CommandHold, StaleCommandKeepsTheHold)
 {
   // Lowered to 0 while the controller still holds the previous height 0.4.
-  EXPECT_EQ(command_hold_action(0.4, 0.4, 0.0, kTol), HoldAction::KEEP);
+  EXPECT_EQ(act(0.4, 0.4, 0.0, kTol), HoldAction::KEEP);
 }
 
 TEST(CommandHold, NewCommandReleasesTheHold)
 {
-  EXPECT_EQ(command_hold_action(0.3, 0.4, 0.0, kTol), HoldAction::RELEASE);
+  EXPECT_EQ(act(0.3, 0.4, 0.0, kTol), HoldAction::RELEASE);
 }
 
 TEST(CommandHold, CommandAtTheTargetSnapsToIt)
 {
   // Re-seeded exactly to the target, or the stale command already equals it.
-  EXPECT_EQ(command_hold_action(0.0, 0.4, 0.0, kTol), HoldAction::SNAP);
-  EXPECT_EQ(command_hold_action(0.25, 0.25, 0.25, kTol), HoldAction::SNAP);
-  EXPECT_EQ(command_hold_action(0.252, 0.4, 0.25, kTol), HoldAction::SNAP);
+  EXPECT_EQ(act(0.0, 0.4, 0.0, kTol), HoldAction::SNAP);
+  EXPECT_EQ(act(0.25, 0.25, 0.25, kTol), HoldAction::SNAP);
+  EXPECT_EQ(act(0.252, 0.4, 0.25, kTol), HoldAction::SNAP);
 }
 
 TEST(CommandHold, NearMissReseedDoesNotParkShortOfTheTarget)
 {
   // Regression: lowering ended while the lift was still 0.4 mm above 0 and
   // motion control re-seeded to that reading. The hold must keep 0, not 0.0004.
-  EXPECT_EQ(command_hold_action(0.0004, 0.3, 0.0, 0.0005), HoldAction::SNAP);
-  EXPECT_EQ(command_hold_action(0.0006, 0.3, 0.0, 0.0005), HoldAction::RELEASE);
+  EXPECT_EQ(act(0.0004, 0.3, 0.0, 0.0005), HoldAction::SNAP);
+  EXPECT_EQ(act(0.0006, 0.3, 0.0, 0.0005), HoldAction::RELEASE);
+}
+
+TEST(CommandHold, StaleValueAfterASnapReleasesTheHold)
+{
+  // Regression (Series-BLAQ, 2026-12-11): the controller commanded 0 before the
+  // calibration, which finished at the stored height 0.04. Motion control
+  // re-seeded to 0.0402 (SNAP), then commanded 0: that is a real request.
+  double held = 0.0;
+  EXPECT_EQ(command_hold_action(0.0, held, 0.04, 0.0005), HoldAction::KEEP);
+  EXPECT_EQ(command_hold_action(0.0402, held, 0.04, 0.0005), HoldAction::SNAP);
+  EXPECT_TRUE(std::isnan(held));
+  EXPECT_EQ(command_hold_action(0.0, held, 0.04, 0.0005), HoldAction::RELEASE);
 }
 
 TEST(CommandHold, NoCommandKeepsTheHold)
 {
-  EXPECT_EQ(command_hold_action(kNaN, 0.4, 0.0, kTol), HoldAction::KEEP);
-  EXPECT_EQ(command_hold_action(kNaN, kNaN, 0.0, kTol), HoldAction::KEEP);
+  EXPECT_EQ(act(kNaN, 0.4, 0.0, kTol), HoldAction::KEEP);
+  EXPECT_EQ(act(kNaN, kNaN, 0.0, kTol), HoldAction::KEEP);
 }
 
 TEST(CommandHold, FirstCommandAfterNoneReleasesTheHold)
 {
-  EXPECT_EQ(command_hold_action(0.4, kNaN, 0.0, kTol), HoldAction::RELEASE);
+  EXPECT_EQ(act(0.4, kNaN, 0.0, kTol), HoldAction::RELEASE);
 }
 
 TEST(CommandHold, UnknownTargetOnlyReleasesOnChange)
 {
-  EXPECT_EQ(command_hold_action(0.4, 0.4, kNaN, kTol), HoldAction::KEEP);
-  EXPECT_EQ(command_hold_action(0.1, 0.4, kNaN, kTol), HoldAction::RELEASE);
+  EXPECT_EQ(act(0.4, 0.4, kNaN, kTol), HoldAction::KEEP);
+  EXPECT_EQ(act(0.1, 0.4, kNaN, kTol), HoldAction::RELEASE);
 }
 
 // --- Arrival only once the joint has stopped at its target
