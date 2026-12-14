@@ -214,7 +214,6 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
   good_frames_since_offline_.assign(n, 0);
   limit_debounce_.assign(n, LimitDebounce{});
   limit_floor_.assign(n, std::numeric_limits<double>::quiet_NaN());
-  limit_active_count_.assign(n, 0);
   direction_filters_.assign(n, MotionDirectionFilter{});
 
   // -------------------- per-joint parameters --------------------
