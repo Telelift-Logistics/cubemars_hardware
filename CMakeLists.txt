@@ -65,19 +65,27 @@ if(BUILD_TESTING)
   target_include_directories(test_limit_sensor PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
   target_compile_features(test_limit_sensor PUBLIC cxx_std_17)
+  ament_target_dependencies(test_limit_sensor univan_control_msgs)
   ament_add_gtest(test_calibration_target test/test_calibration_target.cpp)
   target_include_directories(test_calibration_target PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
   target_compile_features(test_calibration_target PUBLIC cxx_std_17)
+  ament_target_dependencies(test_calibration_target univan_control_msgs)
   ament_add_gtest(test_top_limit test/test_top_limit.cpp)
   target_include_directories(test_top_limit PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
   target_compile_features(test_top_limit PUBLIC cxx_std_17)
+  ament_target_dependencies(test_top_limit univan_control_msgs)
   ament_add_gtest(test_lift_action test/test_lift_action.cpp)
   target_include_directories(test_lift_action PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
   target_compile_features(test_lift_action PUBLIC cxx_std_17)
   ament_target_dependencies(test_lift_action univan_control_msgs)
+  ament_add_gtest(test_motion_direction test/test_motion_direction.cpp)
+  target_include_directories(test_motion_direction PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  target_compile_features(test_motion_direction PUBLIC cxx_std_17)
+  ament_target_dependencies(test_motion_direction univan_control_msgs)
 endif()
 
 ## EXPORTS
