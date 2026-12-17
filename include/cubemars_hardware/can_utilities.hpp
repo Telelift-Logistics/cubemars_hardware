@@ -160,6 +160,22 @@ namespace cubemars_hardware
     /// @brief Static, joint-specific calibration tuning loaded from URDF.
     /// All position-like values are in the joint's reported units (m or rad,
     /// per the global `use_meters_` flag).
+    /// @brief Where a midpoint calibration finishes (`calibration_return`).
+    enum class CalibrationReturn
+    {
+        ZERO,    ///< Reported position 0 (the bottom).
+        STORED,  ///< The last stored lift position, if usable; else 0.
+    };
+
+    /// @brief Parse the `calibration_return` joint parameter: "zero" or
+    /// "stored". Returns false, leaving @p out unchanged, for any other value.
+    inline bool parse_calibration_return(const std::string & s, CalibrationReturn & out)
+    {
+        if (s == "zero") { out = CalibrationReturn::ZERO; return true; }
+        if (s == "stored") { out = CalibrationReturn::STORED; return true; }
+        return false;
+    }
+
     struct CalibrationConfig
     {
         /// Step issued each cycle while searching for the hard stop.
@@ -205,6 +221,9 @@ namespace cubemars_hardware
         /// Settling delay after issuing SETZEROPOSCMD before the new zero is
         /// trusted in subsequent reads. Empirically 5-50 ms on CubeMars.
         std::chrono::milliseconds zero_settle{20};
+
+        /// Where a midpoint calibration finishes (`calibration_return`).
+        CalibrationReturn return_to{CalibrationReturn::ZERO};
 
         /// Whether this joint participates in calibration at all. Joints that
         /// have `bypass_calibration` set are pre-marked calibrated and skip
@@ -408,6 +427,13 @@ namespace cubemars_hardware
     {
         if (std::isfinite(stored) && stored >= 0.0 && stored <= top) return stored;
         return 0.0;
+    }
+
+    /// @brief Where a midpoint calibration finishes for @p mode: 0 for ZERO,
+    /// calibration_return_target(@p stored, @p top) for STORED.
+    inline double calibration_return_target(CalibrationReturn mode, double stored, double top)
+    {
+        return mode == CalibrationReturn::STORED ? calibration_return_target(stored, top) : 0.0;
     }
 
     /// @brief Whether a joint has arrived at @p target and stopped: |@p pos -

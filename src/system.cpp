@@ -357,6 +357,15 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
     cfg.zero_settle = std::chrono::milliseconds(
       get_joint_param_int(joint, "calibration_zero_settle_ms",
                           static_cast<int>(cfg.zero_settle.count())));
+    const std::string calibration_return =
+      get_joint_param_str(joint, "calibration_return", "zero");
+    if (!parse_calibration_return(calibration_return, cfg.return_to)) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger("CubeMarsSystemHardware"),
+        "Joint %s: calibration_return must be 'zero' or 'stored', got '%s'",
+        joint.name.c_str(), calibration_return.c_str());
+      return hardware_interface::CallbackReturn::ERROR;
+    }
 
     cfg.gpio_sensor_group_name  = get_joint_param_str(joint, "gpio_sensor_group_name", "");
     cfg.gpio_top_sensor_ifc_name = get_joint_param_str(joint, "gpio_top_sensor_ifc_name", "");
@@ -497,7 +506,8 @@ hardware_interface::CallbackReturn CubeMarsSystemHardware::on_init(
       }
     }
 
-    // Lift position persistence: calibration finishes at the stored position.
+    // Lift position persistence: with calibration_return "stored",
+    // calibration finishes at the stored position.
     db_get_lift_state_client_ =
       node_->create_client<DBGetLiftState>(global_cfg_.db_get_lift_state_service);
     db_set_lift_state_client_ =
@@ -1026,15 +1036,15 @@ double CubeMarsSystemHardware::step_calibration(std::size_t i)
       RCLCPP_INFO(rclcpp::get_logger("CubeMarsSystemHardware"),
                   "Joint %zu: midpoint zeroed at %.5f (nominal %.5f), enc_off=%.5f",
                   i, rt.mid_raw, dir_up * half_range, enc_offs_[i]);
-      // Finish at the last stored lift position (reported frame) instead of
-      // the bottom, saving the move back up. Without a usable stored position,
-      // fall back to the bottom (reported 0).
+      // Finish where calibration_return says: the bottom (reported 0), or the
+      // last stored lift position (reported frame), saving the move back up.
+      // Without a usable stored position, fall back to the bottom.
       {
         const double stored = stored_positions_[i].load();
         rt.commanded_setpoint =
-          calibration_return_target(stored, hardware_limits_[i].top);
+          calibration_return_target(cfg.return_to, stored, hardware_limits_[i].top);
         rt.target_position = rt.commanded_setpoint;
-        if (rt.commanded_setpoint != stored) {
+        if (cfg.return_to == CalibrationReturn::STORED && rt.commanded_setpoint != stored) {
           RCLCPP_WARN(rclcpp::get_logger("CubeMarsSystemHardware"),
                       "Joint %zu: stored position %.4f not within [0, %.4f]; returning to bottom",
                       i, stored, hardware_limits_[i].top);
