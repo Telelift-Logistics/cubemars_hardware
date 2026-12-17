@@ -1,5 +1,6 @@
-// Unit tests for where midpoint calibration finishes: the stored lift
-// position when usable, the bottom otherwise.
+// Unit tests for where midpoint calibration finishes: the bottom with
+// calibration_return "zero"; with "stored", the stored lift position when
+// usable, the bottom otherwise.
 
 #include <limits>
 
@@ -11,6 +12,9 @@
 #include "cubemars_hardware/can_utilities.hpp"
 
 using cubemars_hardware::calibration_return_target;
+using cubemars_hardware::CalibrationConfig;
+using cubemars_hardware::CalibrationReturn;
+using cubemars_hardware::parse_calibration_return;
 using cubemars_hardware::command_hold_action;
 using cubemars_hardware::HoldAction;
 using cubemars_hardware::settled_at;
@@ -45,6 +49,43 @@ TEST(CalibrationReturnTarget, FallsBackToBottomWhenNotFinite)
     calibration_return_target(std::numeric_limits<double>::quiet_NaN(), 0.5), 0.0);
   EXPECT_DOUBLE_EQ(
     calibration_return_target(std::numeric_limits<double>::infinity(), 0.5), 0.0);
+}
+
+TEST(CalibrationReturnTarget, ZeroModeFinishesAtTheBottom)
+{
+  EXPECT_DOUBLE_EQ(calibration_return_target(CalibrationReturn::ZERO, 0.25, 0.5), 0.0);
+  EXPECT_DOUBLE_EQ(
+    calibration_return_target(
+      CalibrationReturn::ZERO, std::numeric_limits<double>::quiet_NaN(), 0.5), 0.0);
+}
+
+TEST(CalibrationReturnTarget, StoredModeFinishesAtTheUsableStoredPosition)
+{
+  EXPECT_DOUBLE_EQ(calibration_return_target(CalibrationReturn::STORED, 0.25, 0.5), 0.25);
+  EXPECT_DOUBLE_EQ(calibration_return_target(CalibrationReturn::STORED, 0.51, 0.5), 0.0);
+}
+
+TEST(CalibrationReturn, DefaultsToZero)
+{
+  EXPECT_EQ(CalibrationConfig{}.return_to, CalibrationReturn::ZERO);
+}
+
+TEST(CalibrationReturn, ParsesKnownValues)
+{
+  CalibrationReturn r = CalibrationReturn::STORED;
+  EXPECT_TRUE(parse_calibration_return("zero", r));
+  EXPECT_EQ(r, CalibrationReturn::ZERO);
+  EXPECT_TRUE(parse_calibration_return("stored", r));
+  EXPECT_EQ(r, CalibrationReturn::STORED);
+}
+
+TEST(CalibrationReturn, RejectsUnknownValuesAndKeepsTheCurrentOne)
+{
+  CalibrationReturn r = CalibrationReturn::STORED;
+  EXPECT_FALSE(parse_calibration_return("", r));
+  EXPECT_FALSE(parse_calibration_return("Zero", r));
+  EXPECT_FALSE(parse_calibration_return("top", r));
+  EXPECT_EQ(r, CalibrationReturn::STORED);
 }
 
 // --- Hold on the controller's command after a calibration or lowering
