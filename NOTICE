@@ -1,0 +1,32 @@
+cubemars_hardware
+
+This package is a modified copy of cubemars_hardware by Jan-Marco Haldemann:
+
+  Repository: https://github.com/OpenFieldAutomation-OFA/cubemars_hardware
+  Copied from commit: 1827512f22e3842ff68100a8179d214b2986eecb
+
+License
+
+The original repository declares the Apache License, Version 2.0 in its
+package.xml, but it does not include the text of the license. The LICENSE file in
+this repository was added by Telelift GmbH. It is an unmodified copy of
+https://www.apache.org/licenses/LICENSE-2.0.txt.
+
+include/cubemars_hardware/visibility_control.h is Copyright 2021 ros2_control
+Development Team, licensed under the Apache License, Version 2.0.
+
+Modifications
+
+Telelift GmbH modified these files:
+
+- CMakeLists.txt
+- README.md
+- include/cubemars_hardware/system.hpp
+- package.xml
+- src/system.cpp
+
+and added these:
+
+- include/cubemars_hardware/can_utilities.hpp
+- include/cubemars_hardware/lift_action_utils.hpp
+- the tests in test/
